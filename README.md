@@ -1,0 +1,111 @@
+# Email Cleanup & Organizer (`email-cleanup`)
+
+A zero-dependency (**Python 3 stdlib-only**) desktop/web and CLI email organizer for **iCloud Mail, Gmail, Fastmail, Yahoo/AOL, Proton Bridge, or any IMAP account**.
+
+Built around strict read-first safety: header scanning never marks unread emails as read (`EXAMINE` + `BODY.PEEK`), passwords stay in **macOS Keychain**, real people you email in `\Sent` are automatically shielded from Trash, every bulk action previews first and moves to **Trash** (never permanent purge), and every run logs `Message-ID`s for 1-click multi-run **Undo / Rollback**.
+
+---
+
+## Key Features
+
+- **Transparent Guided Triage & Power-User Web UI (`Light`, `Dark`, and `Warm & Cozy Heirloom` themes):**
+  - **Card 1 (`Spam, Promos & Expired Codes -> Trash`):** Inline message preview with `[Unread]` warnings, sender, subject, matched rule name, and per-row `Change rule...` overrides.
+  - **Card 2 (`Real Mail Ready to File -> Saved/`):** Shows both read messages ready to file now and **unread matched messages waiting safely in `INBOX` until read** (with per-folder counts, inline viewer, and an optional *"file unread now"* toggle).
+  - **Card 3 (`Staying Safe & Protected`):** Shields `\Sent`-folder contacts, VIPs, starred/flagged messages, and recent unread mail.
+  - **Transparent Sender Triage:** Every new/unsorted sender shows an explicit confidence & action badge (`★ High Confidence: File -> Saved/Finance & Bills`, `Suggested (Review)`, or `Needs Your Choice`), exact `Why:` signal, checkboxes with a live `Checked to apply` summary, a full **`Saved/*` folder dropdown**, and **`Fine-Tune Rule…`** (with live mailbox rule testing).
+- **166+ Built-In Financial Institutions & Universal `Saved/` Taxonomy:**
+  - Out-of-the-box topic routing (`Saved/Finance & Bills`, `Saved/Orders & Receipts`, `Saved/Medical`, `Saved/Insurance`, `Saved/Home & Property`, `Saved/Vehicles & Repairs`, `Saved/Gov, Taxes & Legal`, `Saved/Travel & Events`, `Saved/Accounts & Subscriptions`, plus optional `School & Education`, `Pets`, `Business`, and per-person `Saved/People/<Name>`).
+- **Multi-Account Switcher:** Manage multiple IMAP accounts (`iCloud`, `Gmail`, `Yahoo`, `Fastmail`, etc.) with isolated caches and rules from the top-right account selector.
+- **Native macOS `.app` Shortcut (`install-app`):** Generates a double-clickable `Mail Cleanup.app` on Desktop or `~/Applications` with a custom Retina icon and zero Gatekeeper warnings.
+- **Safe RFC 8058 One-Click Unsubscribes:** Automated HTTPS `List-Unsubscribe=One-Click` POSTs only for approved senders (SSRF-hardened).
+- **Future `.ics` Calendar Invite Sync & Daily `launchd` Automation:** Extracts strictly future appointments/reservations and forwards deduplicated `.ics` invites to your work/primary calendar.
+
+---
+
+## Quickstart
+
+Requires **Python 3.10+** on macOS (zero `pip` packages needed):
+
+```zsh
+git clone git@github.com:teamharp/email-cleanup.git ~/gemini/email-cleanup
+cd ~/gemini/email-cleanup
+
+# Launch the local Web UI in your browser
+python3 email_cleanup.py ui
+
+# Optional: create a native double-clickable Mail Cleanup.app on Desktop or ~/Applications
+python3 email_cleanup.py install-app
+python3 email_cleanup.py install-app --dest ~/Applications
+```
+
+On first launch, choose your provider (`iCloud`, `Gmail`, `Fastmail`, `Yahoo`, `Proton Bridge`, or `Custom IMAP`) and enter your **App Password**—it is stored directly in **macOS Keychain**.
+
+---
+
+## CLI Commands
+
+You can drive every workflow from the terminal via `python3 email_cleanup.py <command>` (or `python3 scripts/icloud_mail.py <command>`):
+
+```zsh
+# 1. Configure account & save App Password in macOS Keychain
+python3 email_cleanup.py auth
+
+# 2. Read-only header sync & offline HTML/JSON/Markdown reports
+python3 email_cleanup.py sync --folder INBOX
+python3 email_cleanup.py report --folder INBOX
+
+# 3. Preview dry-run (default: changes nothing on server)
+python3 email_cleanup.py unsubscribe
+python3 email_cleanup.py apply
+
+# 4. Execute approved unsubscribes & folder/Trash moves
+python3 email_cleanup.py unsubscribe --execute
+python3 email_cleanup.py apply --execute
+
+# 5. Multi-run history & Message-ID rollback back to INBOX
+python3 email_cleanup.py history --limit 20
+python3 email_cleanup.py rollback --run-id <RUN_ID>
+python3 email_cleanup.py rollback --run-id <RUN_ID> --execute
+
+# 6. Preview or execute legacy archive folder migration into Saved/*
+python3 email_cleanup.py migrate
+python3 email_cleanup.py migrate --execute
+
+# 7. Preview or send future appointment .ics calendar invites
+python3 email_cleanup.py sync-invites --folder INBOX
+python3 email_cleanup.py sync-invites --folder INBOX --execute
+
+# 8. Daily macOS launchd background schedule
+python3 email_cleanup.py schedule --install --hour 8 --minute 0
+python3 email_cleanup.py schedule --status
+```
+
+See [docs/rules-schema.md](./docs/rules-schema.md) for the full `rules.json` matching schema and [SETUP_NEW_MAC.md](./SETUP_NEW_MAC.md) for setting up a fresh Mac.
+
+---
+
+## Local Data & Privacy
+
+All personal configuration, cached headers, and rules remain strictly on your machine in `~/.local/share/icloud-mail-cleanup/` (override anytime via `--data-dir` or `ICLOUD_CLEANUP_DIR`), never inside the git repository:
+
+- **macOS Keychain (`icloud-mail-cleanup`):** App-Specific / IMAP passwords
+- `config.json` & `profiles.json` (`0600`): Account connection settings, theme, and `Saved/` topic preferences
+- `mail_cache.db`: Local SQLite header cache, `sent_contacts`, `action_log`, `unsubscribe_log`, and `calendar_invite_log`
+- `rules.json` (`0600`): Folder, Trash, VIP, and approved 1-click unsubscribe rules
+
+---
+
+## Running Tests
+
+```zsh
+python3 -m unittest discover -s scripts -p "test_toolkit.py" -v
+```
+
+---
+
+## License & Disclaimer
+
+Copyright 2026 teamharp. Licensed under the [Apache License 2.0](./LICENSE) (see also [NOTICE](./NOTICE)).
+
+This software is provided **"AS IS"**, without warranty of any kind, express or implied. Review dry-run previews before executing mailbox rules, and use built-in Trash-first safety and `Message-ID` rollback at your own discretion and risk.
+

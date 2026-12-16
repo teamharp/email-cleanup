@@ -1,0 +1,28 @@
+# Bytecode & Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# macOS metadata & local app bundles
+.DS_Store
+*.app/
+
+# Personal runtime data (stored in ~/.local/share/icloud-mail-cleanup/ by default)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+config.json
+profiles.json
+rules.json
+rules.*.json
+!scripts/rules.example.json
+top_senders.json
+triage_report.html
+unsubscribe_candidates.md
+upcoming_appointments_raw.json
+*.log
+*.pid
+*.url

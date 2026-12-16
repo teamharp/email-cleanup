@@ -1,0 +1,315 @@
+{
+  "settings": {
+    "protect_flagged": true,
+    "protect_unread_recent_days": 14,
+    "file_only_when_read": false,
+    "protect_sent_contacts": true
+  },
+  "vip_allowlist": {
+    "emails": [],
+    "domains": [],
+    "subject_keywords": []
+  },
+  "folder_rules": [
+    {
+      "name": "Medical - Patient Portals & Billing Platforms (Read Only)",
+      "target_folder": "Medical",
+      "read_only": true,
+      "root_domains": [
+        "eclinicalmail.com",
+        "patient-message.com",
+        "phreesia-mail.com",
+        "phreesia.com",
+        "practicemailer.com",
+        "mychart.com",
+        "healow.com",
+        "smilereminder.com",
+        "solutionreach.com",
+        "hmebillpay.com",
+        "questdiagnostics.com",
+        "labcorp.com",
+        "advancedmd.com",
+        "simplepractice.com",
+        "adapthealth.com",
+        "snapworx.com",
+        "zocdoc.com",
+        "waystar.com"
+      ],
+      "sender_name_excludes": [
+        "animal hospital",
+        "veterinary",
+        "vet clinic"
+      ],
+      "subject_excludes": [
+        "wellness exam",
+        "veterinary"
+      ]
+    },
+    {
+      "name": "Medical - Doctors, Clinics & Specialists (Read Only)",
+      "target_folder": "Medical",
+      "read_only": true,
+      "sender_name_regex": [
+        "\\b(?:gastroenterology|endo(?:scopy)?\\s+center|orthopaedics?|orthopedics?|dermatology|dentistry|dental\\s+(?:care|center|group|office)|ear,?\\s*nose,?\\s*(?:and|&)\\s*throat|cardiology|pediatrics?|ophthalmology|optometry|urology|neurology|oncology|radiology|urgent\\s+care|medical\\s+(?:center|group|associates|account\\s+team|billing)|health\\s+system)\\b"
+      ],
+      "sender_name_excludes": [
+        "animal hospital",
+        "veterinary",
+        "vet clinic",
+        "pet "
+      ],
+      "subject_excludes": [
+        "newsletter",
+        "veterinary",
+        "wellness exam"
+      ]
+    },
+    {
+      "name": "Insurance - Carriers, Policies & Claims (Read Only)",
+      "target_folder": "Insurance",
+      "read_only": true,
+      "root_domains": [
+        "statefarm.com",
+        "statefarmservice.com",
+        "statefarminfo.com",
+        "libertymutual.com",
+        "email-libertymutual.com",
+        "assurant.com",
+        "geico.com",
+        "progressive.com",
+        "allstate.com",
+        "usaa.com",
+        "travelers.com",
+        "nationwide.com",
+        "chubb.com",
+        "farmers.com",
+        "uhc.com",
+        "aetna.com",
+        "cigna.com",
+        "anthem.com",
+        "humana.com",
+        "bcbs.com",
+        "sfdividend.com"
+      ]
+    },
+    {
+      "name": "Orders - Read Receipts, Confirmations & Delivery Notices",
+      "target_folder": "Orders",
+      "read_only": true,
+      "subject_regex": [
+        "\\border\\s*(?:#|number|no\\.?\\s*)?\\s*[a-z0-9-]*\\d",
+        "\\b(order|shipping|shipment|delivery)\\s+(confirm(ed|ation)|receipt|received|processed|processing|fulfilled|update|updated|notice|notification)\\b",
+        "\\b(your|thanks for your|new|online|review your|bookstore|has added a comment to your)\\s+[\\w\\s&'.-]{0,25}order\\b",
+        "\\bplacing\\s+a\\s+(?:mobile\\s+)?order\\b",
+        "\\b(item|package|shipment|order)\\b.{0,45}\\b(delivered|out for delivery|expected delivery|on the way|has shipped|has been shipped|shipping has been updated)\\b",
+        "\\b(usps|ups|fedex|dhl)\\b.{0,30}\\b(delivered|expected delivery|out for delivery|ereceipt)\\b",
+        "\\b(your|store|online|purchase)\\s+(e-?receipt|receipt)\\b",
+        "\\be-?receipt\\b",
+        "\\bbackorder\\s+to\\s+ship\\b"
+      ],
+      "subject_excludes": [
+        "tax receipt",
+        "donation",
+        "gastroenterology",
+        "dermatology",
+        "medical",
+        "orthopaedics",
+        "health",
+        "receipt for your visit",
+        "parking receipt",
+        "forms response",
+        "feedback",
+        "follow up",
+        "survey",
+        "what did you think",
+        "out for delivery",
+        "% off",
+        "has been executed",
+        "limit order",
+        "market order"
+      ]
+    }
+  ],
+  "trash_rules": [
+    {
+      "name": "Expired One-Time Codes & Magic Sign-In Links (> 1 hr)",
+      "sender_emails": [],
+      "sender_domains": [],
+      "root_domains": [],
+      "subject_contains": [],
+      "subject_regex": [
+        "\\b(one[- ]time|single[- ]use)\\b.{0,30}\\b(code|passcode|password|link|pin|key)\\b",
+        "\\b(passcode|otp)\\b",
+        "\\b(verification|confirmation|security|login|sign[- ]?in|auth(?:entication)?|temporary\\s+(?:access|reset|login|sign[- ]?in))\\s+(code|key|pin|link)\\b",
+        "\\b(magic|secure)\\s+(?:sign[- ]?in\\s+|log[- ]?in\\s+)?link\\b",
+        "\\bverify\\s+your\\s+(email|account|identity|profile|device|sign[- ]?in|log[- ]?in)\\b",
+        "\\bconfirm\\s+your\\s+(email|sign[- ]?in|log[- ]?in|identity)\\b",
+        "\\b(login|sign[- ]?in)\\s+request\\b",
+        "\\baccess\\s+link\\b",
+        "^sign[- ]?in\\s+to\\s+(?:my|your)\\s+account$",
+        "\\bemail\\s+verification\\b",
+        "\\byour\\s+[a-z0-9\u00ae\u2122.\\-\\s]{1,20}\\s+code(?:\\s*[:#-]|\\s+is\\b|$)"
+      ],
+      "subject_excludes": [
+        "promo code",
+        "discount code",
+        "coupon code",
+        "off code",
+        "referral code",
+        "recovery code",
+        "backup code",
+        "password was changed",
+        "password has been",
+        "new device",
+        "unrecognized",
+        "verification complete",
+        "flight confirmation",
+        "secure file",
+        "qr code",
+        "free "
+      ],
+      "older_than_hours": 1,
+      "older_than_days": null,
+      "unread_only": false,
+      "read_only": false,
+      "has_unsubscribe": null
+    },
+    {
+      "name": "Amazon Out for Delivery (Throwaway, > 1 day)",
+      "sender_domains": [
+        "amazon.com"
+      ],
+      "subject_contains": [
+        "out for delivery"
+      ],
+      "older_than_days": 1
+    },
+    {
+      "name": "Password Changed & Reset Notices (Read Only)",
+      "read_only": true,
+      "subject_regex": [
+        "\\bpassword(?:'s)?\\s+(?:has\\s+been|was|is|been)?\\s*(?:changed|updated|reset)\\b",
+        "\\bpassword\\s+(?:change|changed|reset|update|updated)\\b",
+        "\\b(?:reset|resetting|set\\s+up)\\s+(?:your\\s+)?(?:[a-z0-9&'.\\-\\s]{1,25}\\s+)?(?:new\\s+)?password\\b"
+      ],
+      "subject_excludes": [
+        "recovery code",
+        "backup code",
+        "breach",
+        "compromised",
+        "leaked"
+      ]
+    },
+    {
+      "name": "Login & New-Device Security Alerts (Read Only)",
+      "read_only": true,
+      "subject_regex": [
+        "\\bnew\\s+(?:login|log[- ]?in|sign[- ]?in)\\b",
+        "\\b(?:login|log[- ]?in|sign[- ]?in)\\s+(?:attempt|detected|activity)\\b",
+        "\\b(?:new\\s+device|new\\s+trusted\\s+device)\\b",
+        "\\b(?:someone\\s+signed\\s+in|did\\s+you\\s+(?:just\\s+|recently\\s+)?(?:log\\s+in|sign\\s+in|sign\\s+into))\\b",
+        "\\bdetails\\s+about\\s+your\\s+recent\\s+sign[- ]?in\\b",
+        "^security\\s+alert\\b",
+        "^amazon\\.com:\\s+sign[- ]?in$"
+      ],
+      "subject_excludes": [
+        "recovery code",
+        "backup code",
+        "breach",
+        "compromised",
+        "data breach",
+        "going away"
+      ]
+    },
+    {
+      "name": "Recovery & Backup Codes (Read Only)",
+      "read_only": true,
+      "subject_regex": [
+        "\\b(?:recovery|backup)\\s+codes?\\b"
+      ]
+    },
+    {
+      "name": "Expired Flight Check-In & Pre-Flight Reminders (> 7 days)",
+      "older_than_days": 7,
+      "subject_regex": [
+        "\\btime\\s+to\\s+check[- ]?in\\b",
+        "\\bcheck[- ]?in\\s+(?:now\\s+)?for\\s+your\\s+flight\\b",
+        "\\bcheck[- ]?in\\s+is\\s+now\\s+open\\b",
+        "\\bwhat\\s+you\\s+can\\s+look\\s+forward\\s+to\\s+on\\s+your\\s+flight\\b"
+      ],
+      "subject_excludes": [
+        "receipt",
+        "itinerary",
+        "trip details",
+        "eticket",
+        "e-ticket",
+        "confirmation",
+        "refund",
+        "credit",
+        "statement"
+      ]
+    },
+    {
+      "name": "Surveys, Feedback & Review Requests",
+      "subject_regex": [
+        "\\b(survey|questionnaire)\\b",
+        "\\bfeedback\\b",
+        "\\bhow\\s+(was|did\\s+we\\s+do|likely\\s+are\\s+you\\s+to\\s+recommend|would\\s+you\\s+rate)\\b",
+        "\\b(rate|review)\\s+(?:your\\s+(?:recent\\s+)?(?:purchase|experience|stay|visit|service|delivery|product)|us|our\\s+service)\\b",
+        "\\b(we\\s+value|we.d\\s+appreciate|share)\\s+your\\s+(opinion|feedback|thoughts)\\b",
+        "\\b(would\\s+like|values?)\\s+your\\s+opinion\\b",
+        "\\byour\\s+(voice|opinion)\\s+matters\\b",
+        "\\bwhat\\s+did\\s+you\\s+think\\b",
+        "\\blove\\s+to\\s+hear\\s+how\\s+it\\s+went\\b",
+        "\\bare\\s+you\\s+enjoying\\s+your\\b",
+        "\\btell\\s+us\\s+about\\s+your\\b",
+        "\\btakes?\\s+\\d+\\s+minutes?\\b",
+        "\\bwould\\s+like\\s+to\\s+hear\\s+from\\s+you\\b"
+      ],
+      "subject_excludes": [
+        "receipt",
+        "statement",
+        "invoice",
+        "order #",
+        "order confirm",
+        "ticket",
+        "incident",
+        "case #",
+        "service request"
+      ]
+    },
+    {
+      "name": "Privacy Policy & Terms Updates",
+      "subject_regex": [
+        "\\b(updat\\w*|changes?\\s+to|change\\s+to|review)\\b.{0,50}\\b(privacy|terms|agreement|policies|policy)\\b",
+        "\\b(privacy|terms|policy|policies|agreement)\\b.{0,30}\\bupdat\\w*"
+      ],
+      "subject_excludes": [
+        "password",
+        "billing responsibility",
+        "subscription price",
+        "statement"
+      ]
+    },
+    {
+      "name": "Class-Action Settlement Notices",
+      "subject_regex": [
+        "\\bclass\\s+action\\b",
+        "\\blitigation\\b",
+        "\\bmedical\\s+monitoring\\s+program\\b"
+      ]
+    },
+    {
+      "name": "Ephemeral Parking & Hall Pass Alerts (> 1 day)",
+      "older_than_days": 1,
+      "subject_regex": [
+        "\\bparking\\s+session\\s+is\\s+about\\s+to\\s+expire\\b",
+        "\\bhall\\s+pass\\s+notification\\b"
+      ]
+    }
+  ],
+  "unsubscribe_approved": {
+    "sender_emails": [],
+    "sender_domains": []
+  }
+}
