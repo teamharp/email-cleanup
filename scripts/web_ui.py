@@ -808,6 +808,18 @@ def _build_html_page(session_token: str) -> str:
     font-family: inherit;
   }}
   .btn:disabled, .btn-primary:disabled, .btn-danger:disabled {{ opacity: 0.55; cursor: not-allowed; filter: grayscale(0.75); }}
+  @keyframes btnSpin {{ to {{ transform: rotate(360deg); }} }}
+  .btn-spinner {{
+    display: inline-block;
+    width: 0.85em;
+    height: 0.85em;
+    margin-right: 6px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -0.14em;
+    animation: btnSpin 0.7s linear infinite;
+  }}
   .btn-primary {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
   .btn-primary:hover:not(:disabled) {{ background: var(--accent-hover); border-color: var(--accent-hover); }}
   .btn-danger {{ background: var(--danger); color: #fff; border-color: var(--danger); }}
@@ -4072,7 +4084,7 @@ const TOPIC_SPECS = {topics_js};
   document.getElementById("viewSimpleBtn").addEventListener("click", () => {{ uiModeSessionOverride = null; setCleanupViewMode("simple", true); }});
   document.getElementById("viewAdvancedBtn").addEventListener("click", () => {{ uiModeSessionOverride = null; setCleanupViewMode("advanced", true); }});
   document.getElementById("openTableFromSimpleBtn").addEventListener("click", () => {{ uiModeSessionOverride = "advanced"; setCleanupViewMode("advanced", false); }});
-  document.getElementById("simpleMainRunBtn").addEventListener("click", () => openDryRunModal());
+  document.getElementById("simpleMainRunBtn").addEventListener("click", (ev) => openDryRunModal(ev));
   document.getElementById("quickCustomizeFoldersBtn").addEventListener("click", () => switchTab("settings"));
   document.getElementById("quickUndoLastBtn").addEventListener("click", (ev) => {{
     const rid = ev.currentTarget.dataset.runId;
@@ -4723,46 +4735,75 @@ const TOPIC_SPECS = {topics_js};
     }}
   }}
 
-  async function openDryRunModal() {{
-    const rulesObj = buildRulesFromSelections();
-    const res = await api("/api/rules/save", "POST", {{ rules: rulesObj, folder: activeFolder, ignore_read_only: ignoreReadOnly }});
-    state.rules = rulesObj;
-    state.dry_run_summary = res.dry_run;
-    renderSimpleView();
-    renderRules();
-    const dr = res.dry_run;
-    document.getElementById("modalUnsubCnt").textContent = dr.unsubscribe_count;
-    document.getElementById("modalMoveCnt").textContent = dr.total_folder_moves + dr.total_trash_moves;
+  let dryRunOpening = false;
+  const DRY_RUN_TRIGGER_IDS = ["previewCleanupBtn", "rulesPreviewBtn", "openDryRunBtn", "simpleMainRunBtn"];
 
-    const trashLabel = (state && state.connection && state.connection.trash_folder) || "Trash";
-    const rulesHtml = (dr.rule_summaries || []).map((r) => {{
-      const dest = r.target_folder === "TRASH" ? trashLabel : r.target_folder;
-      const samples = (r.sample_subjects || []).slice(0, 3).map((x) => `<li>${{esc(x)}}</li>`).join("");
-      return `<div style="margin-bottom:8px;"><strong>[${{esc(r.kind.toUpperCase())}}] ${{esc(r.rule_name)}}</strong> &rarr; ${{esc(dest)}} (<strong>${{r.count}}</strong>)<ul style="margin:2px 0 0 18px;padding:0;font-size:0.83rem;color:var(--muted);">${{samples}}</ul></div>`;
-    }}).join("") || '<p class="muted">No messages matched any rule yet.</p>';
+  async function openDryRunModal(_ev) {{
+    if (dryRunOpening) return;
+    dryRunOpening = true;
+    const snapshots = DRY_RUN_TRIGGER_IDS
+      .map((id) => document.getElementById(id))
+      .filter(Boolean)
+      .map((el) => ({{ el, html: el.innerHTML, disabled: el.disabled }}));
+    for (const s of snapshots) {{
+      s.el.disabled = true;
+      s.el.setAttribute("aria-busy", "true");
+      s.el.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span>Calculating preview...';
+    }}
+    // Yield a paint frame so the browser immediately renders the greyed-out spinner state
+    await new Promise((r) => window.requestAnimationFrame(() => setTimeout(r, 0)));
+    try {{
+      const rulesObj = buildRulesFromSelections();
+      const res = await api("/api/rules/save", "POST", {{ rules: rulesObj, folder: activeFolder, ignore_read_only: ignoreReadOnly }});
+      state.rules = rulesObj;
+      state.dry_run_summary = res.dry_run;
+      renderSimpleView();
+      renderRules();
+      const dr = res.dry_run;
+      document.getElementById("modalUnsubCnt").textContent = dr.unsubscribe_count;
+      document.getElementById("modalMoveCnt").textContent = dr.total_folder_moves + dr.total_trash_moves;
 
-    const vipWarnHtml = (dr.protected_vip_senders && dr.protected_vip_senders.length)
-      ? `<div class="callout callout-warn"><strong>Skipped due to VIP Allowlist:</strong> ${{dr.protected_vip_senders.map((v) => `${{esc(v.sender_email)}} (${{v.count}})`).join(", ")}}</div>`
-      : "";
+      const trashLabel = (state && state.connection && state.connection.trash_folder) || "Trash";
+      const rulesHtml = (dr.rule_summaries || []).map((r) => {{
+        const dest = r.target_folder === "TRASH" ? trashLabel : r.target_folder;
+        const samples = (r.sample_subjects || []).slice(0, 3).map((x) => `<li>${{esc(x)}}</li>`).join("");
+        return `<div style="margin-bottom:8px;"><strong>[${{esc(r.kind.toUpperCase())}}] ${{esc(r.rule_name)}}</strong> &rarr; ${{esc(dest)}} (<strong>${{r.count}}</strong>)<ul style="margin:2px 0 0 18px;padding:0;font-size:0.83rem;color:var(--muted);">${{samples}}</ul></div>`;
+      }}).join("") || '<p class="muted">No messages matched any rule yet.</p>';
 
-    document.getElementById("dryRunBody").innerHTML = `
-      <div class="callout">
-        <strong>${{dr.total_folder_moves}}</strong> messages will be organized into folders &bull;
-        <strong>${{dr.total_trash_moves}}</strong> moved to Trash &bull;
-        <strong>${{dr.unsubscribe_count}}</strong> 1-click unsubscribes &bull;
-        <strong>${{dr.protected_vip + dr.protected_flagged}}</strong> VIP/flagged protected
-      </div>
-      ${{vipWarnHtml}}
-      <div style="max-height:240px;overflow-y:auto;">${{rulesHtml}}</div>
-    `;
-    setCleanupModalPhase("preview", dr.unsubscribe_count + dr.total_folder_moves + dr.total_trash_moves);
-    document.getElementById("cleanupModal").classList.add("open");
+      const vipWarnHtml = (dr.protected_vip_senders && dr.protected_vip_senders.length)
+        ? `<div class="callout callout-warn"><strong>Skipped due to VIP Allowlist:</strong> ${{dr.protected_vip_senders.map((v) => `${{esc(v.sender_email)}} (${{v.count}})`).join(", ")}}</div>`
+        : "";
+
+      document.getElementById("dryRunBody").innerHTML = `
+        <div class="callout">
+          <strong>${{dr.total_folder_moves}}</strong> messages will be organized into folders &bull;
+          <strong>${{dr.total_trash_moves}}</strong> moved to Trash &bull;
+          <strong>${{dr.unsubscribe_count}}</strong> 1-click unsubscribes &bull;
+          <strong>${{dr.protected_vip + dr.protected_flagged}}</strong> VIP/flagged protected
+        </div>
+        ${{vipWarnHtml}}
+        <div style="max-height:240px;overflow-y:auto;">${{rulesHtml}}</div>
+      `;
+      setCleanupModalPhase("preview", dr.unsubscribe_count + dr.total_folder_moves + dr.total_trash_moves);
+      document.getElementById("cleanupModal").classList.add("open");
+    }} catch (err) {{
+      window.alert("Could not build cleanup preview: " + (err && err.message ? err.message : err));
+    }} finally {{
+      dryRunOpening = false;
+      for (const s of snapshots) {{
+        s.el.disabled = s.disabled;
+        s.el.removeAttribute("aria-busy");
+        if (s.el.innerHTML.includes("Calculating preview...")) {{
+          s.el.innerHTML = s.html;
+        }}
+      }}
+    }}
   }}
 
   const closeCleanupModal = () => document.getElementById("cleanupModal").classList.remove("open");
-  document.getElementById("openDryRunBtn").addEventListener("click", openDryRunModal);
-  document.getElementById("previewCleanupBtn").addEventListener("click", openDryRunModal);
-  document.getElementById("rulesPreviewBtn").addEventListener("click", openDryRunModal);
+  document.getElementById("openDryRunBtn").addEventListener("click", (ev) => openDryRunModal(ev));
+  document.getElementById("previewCleanupBtn").addEventListener("click", (ev) => openDryRunModal(ev));
+  document.getElementById("rulesPreviewBtn").addEventListener("click", (ev) => openDryRunModal(ev));
   document.getElementById("closeModalBtn").addEventListener("click", closeCleanupModal);
   document.getElementById("cancelModalBtn").addEventListener("click", closeCleanupModal);
   document.getElementById("doneModalBtn").addEventListener("click", closeCleanupModal);

@@ -3363,11 +3363,14 @@ class TestWebUiServer(unittest.TestCase):
             self.assertEqual(r_swp.returncode, 0, r_swp.stderr)
             self.assertIn("Saved/Patterns", r_swp.stdout)
 
-            # Verify Web UI HTML renders new AI assistant and sweep controls cleanly
+            # Verify Web UI HTML renders new AI assistant, sweep controls, and dry-run busy spinner cleanly
             html = web_ui._build_html_page("tok-ui-check")
             self.assertIn("AI Custom-Rule Assistant", html)
             self.assertIn("openSweepBtn", html)
             self.assertIn("sweepModal", html)
+            self.assertIn("dryRunOpening", html)
+            self.assertIn("Calculating preview...", html)
+            self.assertIn("btn-spinner", html)
 
             # HTTP API test for /api/sweep/folders, /api/assist/prompt, /api/assist/preview, /api/assist/apply
             srv, url, tok = web_ui.start_ui_server(
