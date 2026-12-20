@@ -25,6 +25,18 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from app_shortcut import install_macos_app
+from ai_assist import (
+    apply_rule_proposal,
+    build_rule_assistant_context,
+    call_gemini_rule_assistant,
+    delete_gemini_api_key,
+    has_gemini_api_key,
+    load_gemini_api_key,
+    parse_rule_proposal,
+    preview_rule_proposal,
+    render_rule_assistant_prompt,
+    save_gemini_api_key,
+)
 from calendar_invite import (
     LAUNCHD_LABEL,
     build_launchd_plist,
@@ -36,6 +48,7 @@ from calendar_invite import (
 )
 from db import (
     clear_folder_messages,
+    delete_folder_record,
     delete_uids,
     get_cached_uids,
     get_folder_stats,
@@ -1318,6 +1331,7 @@ def _build_html_page(session_token: str) -> str:
             </div>
             <button id="syncBtn" class="btn btn-primary" type="button">Scan Mailbox Now</button>
             <button id="previewCleanupBtn" class="btn" type="button">Preview &amp; Run Cleanup</button>
+            <button id="openSweepBtn" class="btn" type="button">Sweep Other Folders &rarr; Saved/</button>
           </div>
         </div>
         <div class="row-gap" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);justify-content:space-between;">
@@ -1587,6 +1601,54 @@ def _build_html_page(session_token: str) -> str:
         <summary class="muted" style="cursor:pointer;">View raw rules.json</summary>
         <pre id="rawRulesJson" class="log-box" style="margin-top:8px;max-height:320px;"></pre>
       </details>
+
+      <div class="card" style="margin-top:16px;">
+        <h2 style="margin-top:0;">AI Custom-Rule Assistant (Gemini / Antigravity)</h2>
+        <p class="subtitle">Design custom <code>Custom:</code> rules from your scanned headers and attachment metadata — without modifying universal defaults. Every proposed rule is previewed against your cached mail before saving.</p>
+        <div class="field" style="max-width:none;">
+          <label for="assistGoalInput">What would you like to organize?</label>
+          <input id="assistGoalInput" type="text" placeholder="e.g. Save all digital sewing/quilting pattern deliveries to Saved/Patterns, keep unread ones in INBOX, ignore newsletters">
+        </div>
+        <div class="row-gap" style="flex-wrap:wrap;margin-bottom:10px;">
+          <button id="assistCopyPromptBtn" class="btn" type="button">Copy Prompt for Gemini / Antigravity</button>
+          <button id="assistToggleKeyBtn" class="btn" type="button">Gemini API Key (Optional)</button>
+          <button id="assistChatSendBtn" class="btn btn-primary" type="button">Ask Gemini &amp; Preview Rules</button>
+          <span id="assistKeyBadge" class="sub-meta"></span>
+        </div>
+        <div id="assistKeyPanel" class="hidden callout" style="margin-bottom:10px;">
+          <div class="row-gap" style="flex-wrap:wrap;">
+            <input id="assistApiKeyInput" type="password" placeholder="Paste Gemini API key (stored in macOS Keychain)" style="flex:1 1 280px;padding:7px 10px;border:1px solid var(--border);border-radius:7px;background:var(--card);color:var(--text);">
+            <button id="assistSaveKeyBtn" class="btn btn-primary btn-sm" type="button">Save Key</button>
+            <button id="assistClearKeyBtn" class="btn btn-sm" type="button">Clear Key</button>
+          </div>
+          <div class="sub-meta" style="margin-top:4px;">Stored securely in macOS Keychain (never written to <code>config.json</code> or returned to the browser).</div>
+        </div>
+        <details style="margin-top:8px;">
+          <summary class="muted" style="cursor:pointer;">Or paste a JSON rule proposal from Gemini / Antigravity</summary>
+          <div style="margin-top:8px;">
+            <textarea id="assistProposalText" rows="6" placeholder='Paste JSON proposal here: &#123;"explanation": "...", "folder_rules": [...]&#125;' style="width:100%;padding:8px;border:1px solid var(--border);border-radius:7px;background:var(--bg);color:var(--text);font-family:monospace;font-size:0.82rem;"></textarea>
+            <div class="row-gap" style="margin-top:8px;">
+              <button id="assistPreviewPasteBtn" class="btn" type="button">Preview Proposal Matches</button>
+            </div>
+          </div>
+        </details>
+        <div id="assistFeedback" class="help" style="margin-top:8px;"></div>
+        <div id="assistPreviewBox" class="hidden" style="margin-top:12px;">
+          <div id="assistExplanation" class="callout" style="margin-bottom:10px;"></div>
+          <div id="assistProposedList"></div>
+          <div class="row-gap" style="margin-top:10px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:0.86rem;cursor:pointer;">
+              <input id="assistApplyVipChk" type="checkbox" checked>
+              <span>Merge VIP subject keywords</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:0.86rem;cursor:pointer;">
+              <input id="assistApplyLegacyChk" type="checkbox" checked>
+              <span>Merge legacy folder map</span>
+            </label>
+            <button id="assistApplySelectedBtn" class="btn btn-primary" type="button">Save Selected Custom Rules</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- TAB 2: CALENDAR INVITES -->
@@ -1983,6 +2045,18 @@ def _build_html_page(session_token: str) -> str:
           <option value="false">Must NOT have Unsubscribe</option>
         </select>
       </div>
+      <div class="field" style="max-width:none;">
+        <label for="editRuleHasAttachments">Has Attachments</label>
+        <select id="editRuleHasAttachments">
+          <option value="any">Any</option>
+          <option value="true">Must have attachments</option>
+          <option value="false">Must NOT have attachments</option>
+        </select>
+      </div>
+    </div>
+    <div class="field" style="max-width:none;">
+      <label for="editRuleAttachExts">Attachment Extensions <span class="muted">(comma separated, e.g. .pdf, .zip, .svg, .pes, .jef)</span></label>
+      <input id="editRuleAttachExts" type="text" placeholder=".pdf, .zip, .svg, .pes, .jef">
     </div>
     <div class="row-gap" style="gap:18px;margin-bottom:10px;">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
@@ -2026,6 +2100,36 @@ def _build_html_page(session_token: str) -> str:
       <button id="cancelRbBtn" class="btn" type="button">Cancel</button>
       <button id="confirmRbBtn" class="btn btn-danger" type="button">Confirm Rollback</button>
       <button id="doneRbBtn" class="btn btn-primary hidden" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- MULTI-FOLDER SWEEP MODAL -->
+<div id="sweepModal" class="modal-backdrop">
+  <div class="modal" style="max-width:860px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h2 style="margin:0;">Sweep Other Folders &rarr; Saved/</h2>
+      <button id="closeSweepBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <p class="subtitle" style="margin-top:0;">After cleaning your Inbox, sweep existing non-system folders into your <code>Saved/</code> hierarchy. Rules run first; remaining messages follow each folder's setting below. Every move shares one Run ID for 1-click Undo.</p>
+    <div id="sweepFoldersBody" style="max-height:300px;overflow-y:auto;margin-bottom:10px;"></div>
+    <div id="sweepPreviewBox" class="hidden callout" style="max-height:220px;overflow-y:auto;margin-bottom:10px;"></div>
+    <div id="sweepJobBox" class="hidden" style="margin:10px 0;">
+      <div class="progress-wrap">
+        <div class="progress-meta"><span id="sweepProgLabel">Working...</span><span id="sweepProgPct">0%</span></div>
+        <div class="progress-bar"><div id="sweepProgFill" class="progress-fill" style="width:0%"></div></div>
+      </div>
+      <div id="sweepLogs" class="log-box"></div>
+    </div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:0.86rem;margin-bottom:10px;cursor:pointer;">
+      <input id="sweepDeleteEmptyChk" type="checkbox">
+      <span>Delete swept source folders after execution <em>only if verified empty (0 messages left)</em></span>
+    </label>
+    <div id="sweepFeedback" class="help" style="margin-bottom:8px;"></div>
+    <div class="row-gap" style="justify-content:flex-end;">
+      <button id="cancelSweepBtn" class="btn" type="button">Cancel</button>
+      <button id="previewSweepBtn" class="btn" type="button">Preview Sweep (Read-Only)</button>
+      <button id="runSweepBtn" class="btn btn-primary" type="button">Run Sweep Now</button>
     </div>
   </div>
 </div>
@@ -2257,6 +2361,8 @@ const TOPIC_SPECS = {topics_js};
       (r.subject_contains && r.subject_contains.length) ||
       (r.subject_regex && r.subject_regex.length) ||
       (r.subject_excludes && r.subject_excludes.length) ||
+      r.has_attachments !== undefined && r.has_attachments !== null ||
+      (r.attachment_extensions && r.attachment_extensions.length) ||
       r.read_only ||
       r.unread_only ||
       r.older_than_days != null ||
@@ -2286,19 +2392,24 @@ const TOPIC_SPECS = {topics_js};
       unsubEmails.delete(low);
     }}
 
-    // Preserve all non-UI rules (keep sender/domain-specific rules before UI moves, pure catch-all subject rules after)
+    // Preserve all non-UI rules (keep user custom rules and sender/domain/attachment rules before UI moves; pure topic catch-alls after)
     const preservedFolderRules = (base.folder_rules || []).filter((r) => {{
       return !String(r.name || "").startsWith("UI Move:") || isComplexRule(r);
     }});
-    const hasSenderOrDomain = (r) => Boolean(
-      (r.sender_emails && r.sender_emails.length) ||
-      (r.sender_domains && r.sender_domains.length) ||
-      (r.root_domains && r.root_domains.length) ||
-      (r.sender_name_contains && r.sender_name_contains.length) ||
-      (r.sender_name_regex && r.sender_name_regex.length)
-    );
-    const specificPreservedFolderRules = preservedFolderRules.filter(hasSenderOrDomain);
-    const catchAllPreservedFolderRules = preservedFolderRules.filter((r) => !hasSenderOrDomain(r));
+    const isSpecificOrCustom = (r) => {{
+      const nm = String(r.name || "");
+      if (!nm.startsWith("[Topic] ") && !nm.startsWith("UI Move:")) return true;
+      return Boolean(
+        (r.sender_emails && r.sender_emails.length) ||
+        (r.sender_domains && r.sender_domains.length) ||
+        (r.root_domains && r.root_domains.length) ||
+        (r.sender_name_contains && r.sender_name_contains.length) ||
+        (r.sender_name_regex && r.sender_name_regex.length) ||
+        (r.attachment_extensions && r.attachment_extensions.length)
+      );
+    }};
+    const specificPreservedFolderRules = preservedFolderRules.filter(isSpecificOrCustom);
+    const catchAllPreservedFolderRules = preservedFolderRules.filter((r) => !isSpecificOrCustom(r));
     const preservedTrashRules = (base.trash_rules || []).filter((r) => {{
       if (r.name === EXPIRED_OTP_NAME) return false;
       return !String(r.name || "").startsWith("UI Trash:") || isComplexRule(r);
@@ -2571,6 +2682,9 @@ const TOPIC_SPECS = {topics_js};
       if (rule.subject_contains && rule.subject_contains.length) pills.push(`${{rule.subject_contains.length}} subject match(es)`);
       if (rule.subject_regex && rule.subject_regex.length) pills.push(`${{rule.subject_regex.length}} regex pattern(s)`);
       if (rule.subject_excludes && rule.subject_excludes.length) pills.push(`${{rule.subject_excludes.length}} subject exclusion(s)`);
+      if (rule.has_attachments === true) pills.push("has attachments");
+      if (rule.has_attachments === false) pills.push("no attachments");
+      if (rule.attachment_extensions && rule.attachment_extensions.length) pills.push(`attachments: ${{rule.attachment_extensions.join(", ")}}`);
       return pills;
     }};
 
@@ -2943,6 +3057,8 @@ const TOPIC_SPECS = {topics_js};
     document.getElementById("editRuleOlderDays").value = existing.older_than_days != null ? existing.older_than_days : "";
     document.getElementById("editRuleOlderHours").value = existing.older_than_hours != null ? existing.older_than_hours : "";
     document.getElementById("editRuleHasUnsub").value = existing.has_unsubscribe === true ? "true" : (existing.has_unsubscribe === false ? "false" : "any");
+    document.getElementById("editRuleHasAttachments").value = existing.has_attachments === true ? "true" : (existing.has_attachments === false ? "false" : "any");
+    document.getElementById("editRuleAttachExts").value = (existing.attachment_extensions || []).join(", ");
     document.getElementById("editRuleReadOnly").checked = Boolean(existing.read_only);
     document.getElementById("editRuleUnreadOnly").checked = Boolean(existing.unread_only);
     document.getElementById("editRuleError").textContent = "";
@@ -2979,15 +3095,19 @@ const TOPIC_SPECS = {topics_js};
 
     const unsubSel = document.getElementById("editRuleHasUnsub").value;
     const hasUnsub = unsubSel === "true" ? true : (unsubSel === "false" ? false : null);
+    const attSel = document.getElementById("editRuleHasAttachments").value;
+    const hasAttachments = attSel === "true" ? true : (attSel === "false" ? false : null);
+    const attachExts = parseListText(document.getElementById("editRuleAttachExts").value, {{ splitComma: true, lower: true }}).map((x) => x.startsWith(".") ? x : "." + x);
     const readOnly = document.getElementById("editRuleReadOnly").checked;
     const unreadOnly = document.getElementById("editRuleUnreadOnly").checked;
 
     const hasCriteria = senderEmails.length || senderDomains.length || rootDomains.length ||
       senderNameContains.length || senderNameRegex.length ||
       subjectContains.length || subjectRegex.length || olderDays !== null ||
-      olderHours !== null || readOnly || unreadOnly || hasUnsub !== null;
+      olderHours !== null || readOnly || unreadOnly || hasUnsub !== null ||
+      hasAttachments !== null || attachExts.length;
     if (!hasCriteria) {{
-      return {{ error: "Add at least one matching condition (sender, sender name, domain, subject, age, read state, or unsubscribe header)." }};
+      return {{ error: "Add at least one matching condition (sender, sender name, domain, subject, attachment, age, read state, or unsubscribe header)." }};
     }}
 
     const newRule = {{
@@ -3006,6 +3126,8 @@ const TOPIC_SPECS = {topics_js};
       unread_only: unreadOnly,
       read_only: readOnly,
       has_unsubscribe: hasUnsub,
+      has_attachments: hasAttachments,
+      attachment_extensions: attachExts,
     }};
     if (newType === "folder") newRule.target_folder = targetFolder || "TestFolder";
     return {{ name, newType, newRule, error: "" }};
@@ -5037,6 +5159,260 @@ const TOPIC_SPECS = {topics_js};
     document.body.innerHTML = '<div class="container"><div class="card"><h2>Mail Cleanup &amp; Organizer closed</h2><p class="subtitle">You can close this browser tab now.</p></div></div>';
   }});
 
+  // === AI Custom-Rule Assistant ===
+  let lastAssistProposal = null;
+  let assistChatHistory = [];
+
+  function renderAssistPreview(proposal, preview) {{
+    lastAssistProposal = proposal;
+    const box = document.getElementById("assistPreviewBox");
+    const expl = document.getElementById("assistExplanation");
+    const list = document.getElementById("assistProposedList");
+    if (!box || !expl || !list) return;
+    box.classList.remove("hidden");
+    expl.innerHTML = `<strong>Proposed Summary:</strong> ${{esc(proposal.explanation || "Review each rule below before saving.")}}`;
+    const parts = [];
+    (preview.folder_rule_previews || []).forEach((p, idx) => {{
+      const warn = (p.warnings || []).map((w) => `<div style="color:var(--danger);font-size:0.82rem;">&#9888; ${{esc(w)}}</div>`).join("");
+      const samples = (p.sample_matches || []).slice(0, 5).map((m) =>
+        `<li><code>${{esc(m.date || "?")}}</code> [${{m.is_unread ? "Unread" : "Read"}}] <strong>${{esc(m.sender_email)}}</strong> &mdash; ${{esc(m.subject)}}</li>`
+      ).join("");
+      parts.push(`<div class="callout" style="margin-bottom:8px;">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" class="assist-frule-chk" data-idx="${{idx}}" checked>
+          <strong>${{esc(p.name)}}</strong> &rarr; <code>${{esc(p.target_folder)}}</code>
+          <span class="badge badge-ok">${{p.read_matches}} read / ${{p.all_matches}} all match</span>
+        </label>
+        ${{warn}}
+        ${{samples ? `<ul style="margin:6px 0 0 22px;font-size:0.82rem;">${{samples}}</ul>` : '<div class="sub-meta" style="margin-left:22px;">No cached messages currently match.</div>'}}
+      </div>`);
+    }});
+    (preview.trash_rule_previews || []).forEach((p, idx) => {{
+      const warn = (p.warnings || []).map((w) => `<div style="color:var(--danger);font-size:0.82rem;">&#9888; ${{esc(w)}}</div>`).join("");
+      parts.push(`<div class="callout" style="margin-bottom:8px;">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" class="assist-trule-chk" data-idx="${{idx}}" checked>
+          <strong>${{esc(p.name)}}</strong> &rarr; <code>TRASH</code>
+          <span class="badge badge-warn">${{p.read_matches}} read / ${{p.all_matches}} all match</span>
+        </label>
+        ${{warn}}
+      </div>`);
+    }});
+    if (proposal.vip_subject_keywords && proposal.vip_subject_keywords.length) {{
+      parts.push(`<div class="sub-meta"><strong>VIP subject keywords:</strong> ${{proposal.vip_subject_keywords.map(esc).join(", ")}}</div>`);
+    }}
+    if (proposal.legacy_folder_map && Object.keys(proposal.legacy_folder_map).length) {{
+      parts.push(`<div class="sub-meta"><strong>Legacy folder map:</strong> ${{esc(JSON.stringify(proposal.legacy_folder_map))}}</div>`);
+    }}
+    list.innerHTML = parts.join("") || '<div class="sub-meta">No rules proposed.</div>';
+  }}
+
+  const assistToggleKeyBtn = document.getElementById("assistToggleKeyBtn");
+  if (assistToggleKeyBtn) {{
+    assistToggleKeyBtn.addEventListener("click", () => {{
+      document.getElementById("assistKeyPanel").classList.toggle("hidden");
+    }});
+  }}
+  const assistSaveKeyBtn = document.getElementById("assistSaveKeyBtn");
+  if (assistSaveKeyBtn) {{
+    assistSaveKeyBtn.addEventListener("click", async () => {{
+      const fb = document.getElementById("assistFeedback");
+      const key = document.getElementById("assistApiKeyInput").value.trim();
+      if (!key) {{ fb.textContent = "Enter a Gemini API key first."; return; }}
+      try {{
+        const res = await api("/api/assist/key", "POST", {{ api_key: key }});
+        document.getElementById("assistApiKeyInput").value = "";
+        document.getElementById("assistKeyBadge").textContent = res.has_gemini_key ? "Gemini key saved in Keychain" : "";
+        fb.textContent = "Saved Gemini API key securely in macOS Keychain.";
+      }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
+    }});
+  }}
+  const assistClearKeyBtn = document.getElementById("assistClearKeyBtn");
+  if (assistClearKeyBtn) {{
+    assistClearKeyBtn.addEventListener("click", async () => {{
+      const fb = document.getElementById("assistFeedback");
+      try {{
+        await api("/api/assist/key", "POST", {{ clear: true }});
+        document.getElementById("assistKeyBadge").textContent = "";
+        fb.textContent = "Removed Gemini API key from macOS Keychain.";
+      }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
+    }});
+  }}
+  const assistCopyPromptBtn = document.getElementById("assistCopyPromptBtn");
+  if (assistCopyPromptBtn) {{
+    assistCopyPromptBtn.addEventListener("click", async () => {{
+      const fb = document.getElementById("assistFeedback");
+      try {{
+        const goal = document.getElementById("assistGoalInput").value.trim();
+        const res = await api("/api/assist/prompt", "POST", {{ folder: activeFolder, goal }});
+        document.getElementById("assistKeyBadge").textContent = res.has_gemini_key ? "Gemini key saved in Keychain" : "No Gemini key configured (copy/paste prompt works anytime)";
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          await navigator.clipboard.writeText(res.prompt);
+          fb.textContent = "Copied privacy-safe prompt to clipboard — paste it into Gemini or Antigravity, then paste the JSON reply below.";
+        }} else {{
+          document.getElementById("assistProposalText").value = res.prompt;
+          fb.textContent = "Prompt placed in text box below.";
+        }}
+      }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
+    }});
+  }}
+  const assistChatSendBtn = document.getElementById("assistChatSendBtn");
+  if (assistChatSendBtn) {{
+    assistChatSendBtn.addEventListener("click", async () => {{
+      const fb = document.getElementById("assistFeedback");
+      const goal = document.getElementById("assistGoalInput").value.trim();
+      if (!goal) {{ fb.textContent = "Describe what you want to organize first."; return; }}
+      assistChatHistory.push({{ role: "user", text: goal }});
+      fb.textContent = "Asking Gemini and previewing proposed rules against your cache...";
+      try {{
+        const res = await api("/api/assist/chat", "POST", {{ folder: activeFolder, messages: assistChatHistory }});
+        assistChatHistory.push({{ role: "model", text: JSON.stringify(res.proposal) }});
+        renderAssistPreview(res.proposal, res.preview);
+        fb.textContent = "Preview ready! Review matches and click Save Selected Custom Rules.";
+      }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
+    }});
+  }}
+  const assistPreviewPasteBtn = document.getElementById("assistPreviewPasteBtn");
+  if (assistPreviewPasteBtn) {{
+    assistPreviewPasteBtn.addEventListener("click", async () => {{
+      const fb = document.getElementById("assistFeedback");
+      const proposalText = document.getElementById("assistProposalText").value.trim();
+      if (!proposalText) {{ fb.textContent = "Paste a JSON rule proposal first."; return; }}
+      try {{
+        const res = await api("/api/assist/preview", "POST", {{ folder: activeFolder, proposal_text: proposalText }});
+        renderAssistPreview(res.proposal, res.preview);
+        fb.textContent = "Preview ready! Review matches and click Save Selected Custom Rules.";
+      }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
+    }});
+  }}
+  const assistApplySelectedBtn = document.getElementById("assistApplySelectedBtn");
+  if (assistApplySelectedBtn) {{
+    assistApplySelectedBtn.addEventListener("click", async () => {{
+      const fb = document.getElementById("assistFeedback");
+      if (!lastAssistProposal) return;
+      const selF = Array.from(document.querySelectorAll(".assist-frule-chk:checked")).map((el) => Number(el.dataset.idx));
+      const selT = Array.from(document.querySelectorAll(".assist-trule-chk:checked")).map((el) => Number(el.dataset.idx));
+      try {{
+        const res = await api("/api/assist/apply", "POST", {{
+          proposal: lastAssistProposal,
+          selected_folder_indices: selF,
+          selected_trash_indices: selT,
+          apply_vip_keywords: document.getElementById("assistApplyVipChk").checked,
+          apply_legacy_map: document.getElementById("assistApplyLegacyChk").checked,
+        }});
+        fb.textContent = `Saved ${{res.added_folder_rules}} folder rule(s) and ${{res.added_trash_rules}} trash rule(s) to rules.json.`;
+        document.getElementById("assistPreviewBox").classList.add("hidden");
+        await loadInitial();
+      }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
+    }});
+  }}
+
+  // === Multi-Folder Sweep Modal ===
+  let sweepFoldersCache = [];
+  function collectSweepConfig() {{
+    const rows = Array.from(document.querySelectorAll(".sweep-folder-row"));
+    return rows.map((row) => ({{
+      name: row.dataset.folder,
+      mode: row.querySelector(".sweep-mode-sel").value,
+      target_folder: row.querySelector(".sweep-dest-inp").value.trim(),
+    }}));
+  }}
+  async function openSweepModal() {{
+    const modal = document.getElementById("sweepModal");
+    const bodyEl = document.getElementById("sweepFoldersBody");
+    const fb = document.getElementById("sweepFeedback");
+    document.getElementById("sweepPreviewBox").classList.add("hidden");
+    document.getElementById("sweepJobBox").classList.add("hidden");
+    fb.textContent = "";
+    bodyEl.innerHTML = '<div class="sub-meta">Loading folders...</div>';
+    modal.classList.add("open");
+    try {{
+      const res = await api("/api/sweep/folders");
+      sweepFoldersCache = res.folders || [];
+      if (!sweepFoldersCache.length) {{
+        bodyEl.innerHTML = '<div class="sub-meta">No other non-system folders found to sweep.</div>';
+        return;
+      }}
+      const rowsHtml = sweepFoldersCache.map((f) => {{
+        const curMap = String(f.current_mapping || "");
+        const mode = curMap.toLowerCase() === "keep" ? "skip" : (curMap ? "custom" : "fallback");
+        const destVal = mode === "custom" ? curMap : (f.default_saved_dest || "");
+        const cntLabel = f.server_count != null ? f.server_count : f.cached_count;
+        return `<tr class="sweep-folder-row" data-folder="${{esc(f.name)}}">
+          <td><strong>${{esc(f.name)}}</strong></td>
+          <td style="text-align:right;">${{cntLabel}}</td>
+          <td>
+            <select class="sweep-mode-sel" style="padding:4px 6px;">
+              <option value="fallback" ${{mode === "fallback" ? "selected" : ""}}>Rules + fallback to Saved/</option>
+              <option value="rules_only" ${{mode === "rules_only" ? "selected" : ""}}>Rules only (keep unmatched)</option>
+              <option value="custom" ${{mode === "custom" ? "selected" : ""}}>Rules + fallback to custom folder</option>
+              <option value="skip" ${{mode === "skip" ? "selected" : ""}}>Skip / Leave untouched</option>
+            </select>
+          </td>
+          <td><input class="sweep-dest-inp" type="text" list="folderSuggestions" value="${{esc(destVal)}}" style="width:100%;padding:4px 6px;"></td>
+        </tr>`;
+      }}).join("");
+      bodyEl.innerHTML = `<table><thead><tr><th>Folder</th><th style="text-align:right;">Msgs</th><th>Mode</th><th>Fallback Destination</th></tr></thead><tbody>${{rowsHtml}}</tbody></table>`;
+    }} catch (err) {{
+      fb.textContent = "Error: " + err.message;
+    }}
+  }}
+  const openSweepBtn = document.getElementById("openSweepBtn");
+  if (openSweepBtn) openSweepBtn.addEventListener("click", openSweepModal);
+  const closeSweepBtn = document.getElementById("closeSweepBtn");
+  if (closeSweepBtn) closeSweepBtn.addEventListener("click", () => document.getElementById("sweepModal").classList.remove("open"));
+  const cancelSweepBtn = document.getElementById("cancelSweepBtn");
+  if (cancelSweepBtn) cancelSweepBtn.addEventListener("click", () => document.getElementById("sweepModal").classList.remove("open"));
+
+  const previewSweepBtn = document.getElementById("previewSweepBtn");
+  if (previewSweepBtn) {{
+    previewSweepBtn.addEventListener("click", async () => {{
+      const fb = document.getElementById("sweepFeedback");
+      const pbox = document.getElementById("sweepPreviewBox");
+      fb.textContent = "";
+      try {{
+        const foldersCfg = collectSweepConfig();
+        const start = await api("/api/sweep/preview", "POST", {{ folders: foldersCfg, sync_first: true }});
+        const job = await pollJob(
+          start.job_id,
+          document.getElementById("sweepJobBox"),
+          document.getElementById("sweepLogs"),
+          document.getElementById("sweepProgFill"),
+          document.getElementById("sweepProgLabel"),
+          document.getElementById("sweepProgPct")
+        );
+        const r = job.result || {{}};
+        const destRows = Object.entries(r.destinations || {{}}).map(([d, c]) => `<li><code>${{esc(d)}}</code>: ${{c}} message(s)</li>`).join("");
+        pbox.classList.remove("hidden");
+        pbox.innerHTML = `<strong>Sweep Preview:</strong> ${{r.total_moves || 0}} to file, ${{r.total_trash || 0}} to Trash, ${{r.total_remaining || 0}} left untouched.<ul style="margin:6px 0 0 18px;font-size:0.84rem;">${{destRows || "<li>No moves planned.</li>"}}</ul>`;
+      }} catch (err) {{ fb.textContent = "Preview failed: " + err.message; }}
+    }});
+  }}
+  const runSweepBtn = document.getElementById("runSweepBtn");
+  if (runSweepBtn) {{
+    runSweepBtn.addEventListener("click", async () => {{
+      if (!window.confirm("Execute this multi-folder sweep? All moves share one Run ID so you can Undo from History.")) return;
+      const fb = document.getElementById("sweepFeedback");
+      fb.textContent = "";
+      try {{
+        const foldersCfg = collectSweepConfig();
+        const delEmpty = document.getElementById("sweepDeleteEmptyChk").checked;
+        const start = await api("/api/sweep/execute", "POST", {{ folders: foldersCfg, delete_empty_folders: delEmpty }});
+        const job = await pollJob(
+          start.job_id,
+          document.getElementById("sweepJobBox"),
+          document.getElementById("sweepLogs"),
+          document.getElementById("sweepProgFill"),
+          document.getElementById("sweepProgLabel"),
+          document.getElementById("sweepProgPct")
+        );
+        const r = job.result || {{}};
+        fb.textContent = `Sweep complete! Moved ${{r.total_moved_ok || 0}} message(s) (Run ID: ${{r.run_id || ""}}).`;
+        await loadInitial();
+      }} catch (err) {{ fb.textContent = "Sweep failed: " + err.message; }}
+    }});
+  }}
+
   loadInitial().catch((err) => {{
     document.getElementById("headerSubtitle").textContent = "Error: " + err.message;
   }});
@@ -5234,6 +5610,46 @@ def start_ui_server(
                     HTTPStatus.OK,
                     {"active_profile": cur_pid, "profiles": profs},
                 )
+                return
+
+            if parsed.path == "/api/sweep/folders":
+                from icloud_mail import resolve_legacy_folder_fallback, select_sweep_folders
+
+                _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, _cur_rules_path = _active_context()
+                cfg = load_config(cur_config_path)
+                cs = resolve_connection_settings(cfg)
+                folder_prefix = cs.get("folder_prefix") or "Saved"
+                legacy_map = cfg.get("legacy_folder_map") if isinstance(cfg.get("legacy_folder_map"), dict) else {}
+                conn = init_db(cur_db_path)
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT f.name, COALESCE(f.special_use, '') AS special_use, f.message_count AS server_count,
+                               (SELECT COUNT(*) FROM messages m WHERE m.folder = f.name) AS cached_count
+                        FROM folders f ORDER BY f.name ASC
+                        """
+                    ).fetchall()
+                finally:
+                    conn.close()
+                f_dicts = [{"name": r["name"], "special_use": r["special_use"]} for r in rows]
+                by_name = {r["name"]: r for r in rows}
+                selected = select_sweep_folders(f_dicts, folder_prefix=folder_prefix)
+                out = []
+                for nm in selected:
+                    r = by_name[nm]
+                    cur_map = legacy_map.get(nm) or resolve_legacy_folder_fallback(
+                        nm, folder_prefix=folder_prefix, custom_map=legacy_map
+                    ) or ""
+                    out.append(
+                        {
+                            "name": nm,
+                            "cached_count": int(r["cached_count"] or 0),
+                            "server_count": r["server_count"],
+                            "current_mapping": cur_map,
+                            "default_saved_dest": f"{folder_prefix}/{nm}" if folder_prefix else nm,
+                        }
+                    )
+                self._send_json(HTTPStatus.OK, {"ok": True, "folder_prefix": folder_prefix, "folders": out})
                 return
 
             if parsed.path == "/api/state":
@@ -6299,6 +6715,297 @@ def start_ui_server(
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                     return
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if parsed.path == "/api/assist/prompt":
+                _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, cur_rules_path = _active_context()
+                target_folder = str(body.get("folder") or "INBOX").strip() or "INBOX"
+                goal = str(body.get("goal") or "").strip()
+                cfg = load_config(cur_config_path)
+                rules_obj = load_rules(cur_rules_path) if cur_rules_path.exists() else {}
+                conn = init_db(cur_db_path)
+                try:
+                    ctx = build_rule_assistant_context(conn, cfg, rules_obj, folder=target_folder)
+                finally:
+                    conn.close()
+                prompt = render_rule_assistant_prompt(ctx, user_goal=goal)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "prompt": prompt,
+                        "has_gemini_key": has_gemini_api_key(),
+                        "context_summary": {
+                            "folder": target_folder,
+                            "total_messages": ctx["stats"]["total_messages"],
+                            "unmatched_senders": len(ctx["top_unmatched_senders"]),
+                            "attachments_sampled": ctx["attachment_summary"]["messages_with_attachments_sampled"],
+                        },
+                    },
+                )
+                return
+
+            if parsed.path == "/api/assist/key":
+                if body.get("clear"):
+                    delete_gemini_api_key()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "has_gemini_key": has_gemini_api_key()})
+                    return
+                api_key = str(body.get("api_key") or "").strip()
+                try:
+                    save_gemini_api_key(api_key)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "has_gemini_key": True})
+                return
+
+            if parsed.path == "/api/assist/preview":
+                _cur_pid, _cur_data_dir, cur_db_path, _cur_config_path, cur_rules_path = _active_context()
+                target_folder = str(body.get("folder") or "INBOX").strip() or "INBOX"
+                raw_prop = body.get("proposal_text") if "proposal_text" in body else body.get("proposal")
+                try:
+                    proposal = parse_rule_proposal(raw_prop if raw_prop is not None else "")
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid proposal JSON: {exc}"})
+                    return
+                rules_obj = load_rules(cur_rules_path) if cur_rules_path.exists() else {}
+                conn = init_db(cur_db_path)
+                try:
+                    msgs = get_messages_for_folder(conn, target_folder)
+                    sent_contacts = get_sent_contacts_map(conn)
+                finally:
+                    conn.close()
+                preview = preview_rule_proposal(
+                    proposal,
+                    msgs,
+                    existing_rules=rules_obj,
+                    source_folder=target_folder,
+                    sent_contacts=sent_contacts,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "proposal": proposal, "preview": preview})
+                return
+
+            if parsed.path == "/api/assist/chat":
+                _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, cur_rules_path = _active_context()
+                target_folder = str(body.get("folder") or "INBOX").strip() or "INBOX"
+                messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+                model = str(body.get("model") or "").strip() or None
+                api_key = load_gemini_api_key()
+                if not api_key:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "No Gemini API key configured. Save a key in Keychain or use 'Copy Prompt for Gemini / Antigravity' instead."},
+                    )
+                    return
+                cfg = load_config(cur_config_path)
+                rules_obj = load_rules(cur_rules_path) if cur_rules_path.exists() else {}
+                conn = init_db(cur_db_path)
+                try:
+                    ctx = build_rule_assistant_context(conn, cfg, rules_obj, folder=target_folder)
+                    msgs = get_messages_for_folder(conn, target_folder)
+                    sent_contacts = get_sent_contacts_map(conn)
+                finally:
+                    conn.close()
+                try:
+                    proposal = call_gemini_rule_assistant(
+                        api_key=api_key,
+                        context=ctx,
+                        chat_history=messages,
+                        model=model or "gemini-2.5-flash",
+                    )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                    return
+                preview = preview_rule_proposal(
+                    proposal,
+                    msgs,
+                    existing_rules=rules_obj,
+                    source_folder=target_folder,
+                    sent_contacts=sent_contacts,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "proposal": proposal, "preview": preview})
+                return
+
+            if parsed.path == "/api/assist/apply":
+                _cur_pid, _cur_data_dir, _cur_db_path, cur_config_path, cur_rules_path = _active_context()
+                raw_prop = body.get("proposal")
+                if not isinstance(raw_prop, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing proposal object"})
+                    return
+                try:
+                    proposal = parse_rule_proposal(raw_prop)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid proposal: {exc}"})
+                    return
+                sel_f = body.get("selected_folder_indices")
+                sel_t = body.get("selected_trash_indices")
+                apply_vip = bool(body.get("apply_vip_keywords", True))
+                apply_lm = bool(body.get("apply_legacy_map", True))
+                cfg = load_config(cur_config_path)
+                existing_rules = load_rules(cur_rules_path) if cur_rules_path.exists() else {}
+                next_rules, next_cfg = apply_rule_proposal(
+                    existing_rules,
+                    cfg,
+                    proposal,
+                    selected_folder_indices=[int(i) for i in sel_f] if isinstance(sel_f, list) else None,
+                    selected_trash_indices=[int(i) for i in sel_t] if isinstance(sel_t, list) else None,
+                    apply_vip_keywords=apply_vip,
+                    apply_legacy_map=apply_lm,
+                )
+                cur_rules_path.parent.mkdir(parents=True, exist_ok=True)
+                cur_rules_path.write_text(json.dumps(next_rules, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.chmod(cur_rules_path, 0o600)
+                if apply_lm and proposal.get("legacy_folder_map"):
+                    save_config_settings(cur_config_path, {"legacy_folder_map": next_cfg.get("legacy_folder_map", {})})
+                added_f = len(sel_f) if isinstance(sel_f, list) else len(proposal.get("folder_rules") or [])
+                added_t = len(sel_t) if isinstance(sel_t, list) else len(proposal.get("trash_rules") or [])
+                self._send_json(HTTPStatus.OK, {"ok": True, "added_folder_rules": added_f, "added_trash_rules": added_t})
+                return
+
+            if parsed.path in ("/api/sweep/preview", "/api/sweep/execute"):
+                from icloud_mail import _sync_single_folder, plan_legacy_folder_migration
+
+                is_exec = parsed.path == "/api/sweep/execute"
+                folder_specs = body.get("folders") if isinstance(body.get("folders"), list) else []
+                sync_first = bool(body.get("sync_first", True))
+                delete_empty = bool(body.get("delete_empty_folders", False))
+                _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, cur_rules_path = _active_context()
+
+                def _build_sweep_map(base_cfg: dict[str, Any]) -> tuple[list[tuple[str, str, str]], dict[str, str]]:
+                    lm = dict(base_cfg.get("legacy_folder_map") or {}) if isinstance(base_cfg.get("legacy_folder_map"), dict) else {}
+                    active: list[tuple[str, str, str]] = []
+                    for spec in folder_specs:
+                        if not isinstance(spec, dict):
+                            continue
+                        nm = str(spec.get("name") or "").strip()
+                        mode = str(spec.get("mode") or "fallback").strip().lower()
+                        tf = str(spec.get("target_folder") or "").strip()
+                        if not nm or mode == "skip":
+                            continue
+                        if mode == "rules_only":
+                            lm[nm] = "keep"
+                        elif mode == "custom" and tf:
+                            lm[nm] = tf
+                        active.append((nm, mode, tf))
+                    return active, lm
+
+                def _run_sweep(log_fn: Any, prog_fn: Any) -> dict[str, Any]:
+                    cfg = load_config(cur_config_path)
+                    cs = resolve_connection_settings(cfg)
+                    folder_prefix = cs.get("folder_prefix") or "Saved"
+                    active_specs, next_lm = _build_sweep_map(cfg)
+                    if next_lm != (cfg.get("legacy_folder_map") or {}):
+                        save_config_settings(cur_config_path, {"legacy_folder_map": next_lm})
+                    rules_obj = load_rules(cur_rules_path) if cur_rules_path.exists() else {}
+                    conn = init_db(cur_db_path)
+                    try:
+                        if not active_specs:
+                            prog_fn(100, "No folders selected.")
+                            return {"folders": [], "destinations": {}, "total_moves": 0, "total_trash": 0, "total_remaining": 0, "total_moved_ok": 0}
+                        target_names = [x[0] for x in active_specs]
+                        mode_by_name = {x[0]: x[1] for x in active_specs}
+                        if sync_first or is_exec:
+                            email_addr, app_pw = load_credentials(cur_config_path)
+                            with create_imap_client(email_addr, app_pw, cfg) as client:
+                                live_folders = client.list_folders(include_status=False)
+                                roles = {f["name"]: f.get("special_use", "") for f in live_folders}
+                                for i, src in enumerate(target_names):
+                                    prog_fn(5 + int((i / max(len(target_names), 1)) * 40), f"Syncing {src}...")
+                                    _sync_single_folder(client, conn, src, special_use=roles.get(src, ""), batch_size=200, pause_s=0.1)
+                                    log_fn(f"Synced {src} read-only.")
+                        sent_contacts = get_sent_contacts_map(conn)
+                        plans: list[tuple[str, dict[str, Any]]] = []
+                        destinations: dict[str, int] = {}
+                        total_moves = 0
+                        total_trash = 0
+                        total_remaining = 0
+                        for src in target_names:
+                            msgs = get_messages_for_folder(conn, src)
+                            plan = plan_legacy_folder_migration(
+                                msgs,
+                                rules_obj,
+                                src,
+                                folder_prefix=folder_prefix,
+                                sent_contacts=sent_contacts,
+                                custom_map=next_lm,
+                                default_fallback_to_saved=(mode_by_name.get(src) == "fallback"),
+                            )
+                            plans.append((src, plan))
+                            total_moves += plan["total_folder_moves"]
+                            total_trash += plan["total_trash_moves"]
+                            total_remaining += plan["unmatched_remaining"]
+                            for d, items in plan["folder_moves"].items():
+                                destinations[d] = destinations.get(d, 0) + len(items)
+                            log_fn(f"{src}: {plan['total_folder_moves']} move, {plan['total_trash_moves']} trash, {plan['unmatched_remaining']} remaining")
+
+                        if not is_exec:
+                            prog_fn(100, "Preview complete!")
+                            return {
+                                "folders": [{"name": s, "moves": p["total_folder_moves"], "trash": p["total_trash_moves"], "remaining": p["unmatched_remaining"]} for s, p in plans],
+                                "destinations": destinations,
+                                "total_moves": total_moves,
+                                "total_trash": total_trash,
+                                "total_remaining": total_remaining,
+                            }
+
+                        run_id = make_run_id()
+                        total_moved_ok = 0
+                        email_addr, app_pw = load_credentials(cur_config_path)
+                        with create_imap_client(email_addr, app_pw, cfg) as client:
+                            live_folders = client.list_folders(include_status=False)
+                            trash_folder = cs.get("trash_folder") or detect_special_folder(live_folders, "\\Trash", TRASH_FALLBACK_NAMES)
+                            if not trash_folder:
+                                raise RuntimeError("Could not detect IMAP Trash folder.")
+                            for i, (src, plan) in enumerate(plans):
+                                ops = [("move", d, items) for d, items in plan["folder_moves"].items()]
+                                if plan["trash_matches"]:
+                                    ops.append(("trash", trash_folder, plan["trash_matches"]))
+                                for action_kind, dest_folder, items in ops:
+                                    resolved_dest = client.normalize_folder_name(dest_folder, live_folders)
+                                    by_uid = {int(it["msg"]["uid"]): it for it in items}
+                                    uids = list(by_uid.keys())
+
+                                    def _on_sw(batch_uids: list[int], ok: bool, detail: str, done: int, total: int) -> None:
+                                        nonlocal total_moved_ok
+                                        now_str = utc_now_iso()
+                                        log_actions(conn, [
+                                            {
+                                                "timestamp_utc": now_str,
+                                                "action": action_kind,
+                                                "source_folder": src,
+                                                "dest_folder": resolved_dest,
+                                                "uid": uid,
+                                                "message_id": by_uid[uid]["msg"].get("message_id", ""),
+                                                "sender_email": by_uid[uid]["msg"].get("sender_email", ""),
+                                                "subject": by_uid[uid]["msg"].get("subject", ""),
+                                                "rule_name": by_uid[uid]["rule_name"],
+                                                "status": "ok" if ok else "failed",
+                                                "detail": detail,
+                                                "run_id": run_id,
+                                            }
+                                            for uid in batch_uids
+                                        ])
+                                        if ok:
+                                            delete_uids(conn, src, batch_uids)
+                                            total_moved_ok += len(batch_uids)
+                                    client.move_uids_batched(src, dest_folder, uids, batch_size=50, pause_s=0.25, on_batch=_on_sw)
+                                    log_fn(f"[{src}] {action_kind} {len(uids)} -> {resolved_dest}")
+                                prog_fn(50 + int(((i + 1) / max(len(plans), 1)) * 45), f"Swept {src}...")
+                            if delete_empty:
+                                for src in sorted(target_names, key=lambda n: (-max(n.count("/"), n.count(".")), n.lower())):
+                                    ok_del, detail_del = client.delete_empty_folder(src)
+                                    if ok_del:
+                                        delete_folder_record(conn, src)
+                                        log_fn(f"Deleted empty folder: {src}")
+                                    else:
+                                        log_fn(f"Kept folder {src} ({detail_del})")
+                        prog_fn(100, "Sweep complete!")
+                        return {"run_id": run_id, "total_moved_ok": total_moved_ok, "destinations": destinations}
+                    finally:
+                        conn.close()
+
+                job_id = jobs.start("sweep_execute" if is_exec else "sweep_preview", _run_sweep)
+                self._send_json(HTTPStatus.OK, {"job_id": job_id})
                 return
 
             if parsed.path == "/api/shutdown":

@@ -2806,6 +2806,648 @@ class TestWebUiServer(unittest.TestCase):
         self.assertIn("fine-tune-sugg-btn", html)
         self.assertNotIn("autoAddMarketingBtn", html)
 
+    def test_bodystructure_attachment_parsing_and_fetch_response(self) -> None:
+        meta_multi = (
+            b'12 (UID 901 FLAGS (\\Seen) RFC822.SIZE 45000 '
+            b'INTERNALDATE "19-Dec-2026 10:00:00 +0000" '
+            b'BODYSTRUCTURE ('
+            b'("text" "html" ("charset" "utf-8") NIL NIL "quoted-printable" 1200 40 NIL NIL NIL NIL)'
+            b'("image" "png" ("name" "logo.png") "<cid1>" NIL "base64" 8000 NIL ("inline" ("filename" "logo.png")) NIL NIL)'
+            b'("application" "pdf" ("name" "StarQuilt_Pattern.pdf") NIL NIL "base64" 32000 NIL ("attachment" ("filename" "StarQuilt_Pattern.pdf")) NIL NIL)'
+            b'("application" "zip" NIL NIL NIL "base64" 12000 NIL ("attachment" ("filename" "=?UTF-8?Q?Bonus_Blocks.zip?=")) NIL NIL)'
+            b'"mixed" ("boundary" "b1") NIL NIL NIL))'
+        )
+        names = imap_client.parse_bodystructure_attachments(meta_multi)
+        self.assertEqual(names, ["StarQuilt_Pattern.pdf", "Bonus Blocks.zip"])
+        self.assertEqual(
+            imap_client.extract_attachment_extensions(names),
+            [".pdf", ".zip"],
+        )
+
+        # Split trailing UID/FLAGS element alongside BODYSTRUCTURE + header
+        hdr = (
+            b"From: Indie Designer <hello@indiequilts.example>\r\n"
+            b"Subject: Here is your quilt pattern\r\n"
+            b"Date: Sat, 19 Dec 2026 10:00:00 +0000\r\n\r\n"
+        )
+        raw_resp = [
+            (
+                b'12 (RFC822.SIZE 45000 BODYSTRUCTURE '
+                b'(("application" "octet-stream" ("name" "motif.pes") NIL NIL "base64" 4096 NIL ("attachment" ("filename" "motif.pes")) NIL NIL)) '
+                b"BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {120}",
+                hdr,
+            ),
+            b" UID 902 FLAGS (\\Seen))",
+        ]
+        parsed = imap_client.parse_fetch_response(raw_resp, "INBOX")
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["uid"], 902)
+        self.assertEqual(parsed[0]["has_attachments"], 1)
+        self.assertEqual(json.loads(parsed[0]["attachment_names"]), ["motif.pes"])
+        self.assertEqual(json.loads(parsed[0]["attachment_exts"]), [".pes"])
+
+    def test_db_attachment_migration_and_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "legacy.db"
+            raw_conn = sqlite3.connect(str(db_path))
+            raw_conn.execute(
+                """
+                CREATE TABLE messages (
+                    folder TEXT NOT NULL, uid INTEGER NOT NULL, message_id TEXT,
+                    from_raw TEXT, sender_name TEXT, sender_email TEXT,
+                    sender_domain TEXT, root_domain TEXT, to_raw TEXT,
+                    subject TEXT, date_raw TEXT, date_utc TEXT, internal_date TEXT,
+                    size_bytes INTEGER, flags TEXT, is_unread INTEGER, is_flagged INTEGER,
+                    list_unsubscribe_raw TEXT, unsub_http_urls TEXT, unsub_mailto_urls TEXT,
+                    one_click INTEGER, list_id TEXT, precedence TEXT,
+                    PRIMARY KEY (folder, uid)
+                )
+                """
+            )
+            raw_conn.execute(
+                "INSERT INTO messages (folder, uid, sender_email, subject, is_unread) VALUES ('INBOX', 1, 'a@b.com', 'Pattern PDF', 0)"
+            )
+            raw_conn.commit()
+            raw_conn.close()
+
+            conn = db.init_db(db_path)
+            try:
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                self.assertIn("has_attachments", cols)
+                self.assertIn("attachment_names", cols)
+                self.assertIn("attachment_exts", cols)
+                changed = db.update_message_attachments(
+                    conn,
+                    "INBOX",
+                    [
+                        {
+                            "uid": 1,
+                            "has_attachments": 1,
+                            "attachment_names": ["cozy_quilt.pdf"],
+                            "attachment_exts": [".pdf"],
+                        }
+                    ],
+                )
+                self.assertEqual(changed, 1)
+                row = db.get_messages_for_folder(conn, "INBOX")[0]
+                self.assertEqual(row["has_attachments"], 1)
+                self.assertEqual(json.loads(row["attachment_names"]), ["cozy_quilt.pdf"])
+                self.assertEqual(json.loads(row["attachment_exts"]), [".pdf"])
+            finally:
+                conn.close()
+
+    def test_custom_attachment_and_download_rules_precedence(self) -> None:
+        custom_rules = [
+            {
+                "name": "Custom: Digital Downloads - Delivery Senders",
+                "target_folder": "Saved/Patterns",
+                "read_only": True,
+                "sender_emails": [
+                    "downloads@ravelry.com",
+                    "delivery@shopify.com",
+                    "delivery@uplinkly.com",
+                ],
+                "subject_excludes": ["% off", "flash sale", "newsletter", "survey", "review your", "share your thoughts", "pixieset", "your photos"],
+            },
+            {
+                "name": "Custom: Digital Downloads - Subjects",
+                "target_folder": "Saved/Patterns",
+                "read_only": True,
+                "has_unsubscribe": False,
+                "subject_regex": [r"\bdownload\s+your\s+etsy\s+purchase\b"],
+                "sender_name_excludes": ["pixieset", "apple", "monkeybean", "judge.me"],
+                "subject_excludes": ["% off", "flash sale", "newsletter", "survey", "share your thoughts", "review your", "your photos", "apple account"],
+            },
+            {
+                "name": "Custom: Digital Downloads - Attached Files",
+                "target_folder": "Saved/Patterns",
+                "read_only": True,
+                "attachment_extensions": [".pdf", ".zip", ".svg", ".pes", ".jef"],
+                "subject_regex": [r"\b(?:pattern|quilt(?:ing)?|sewing|block\s+of\s+the\s+month)\b"],
+                "subject_excludes": ["invoice", "statement", "tax", "newsletter"],
+            },
+        ]
+        merged, _ = rules.merge_saved_topic_rules(
+            existing_rules={"folder_rules": custom_rules},
+            folder_prefix="Saved",
+            enabled_topics={"orders_receipts": {"enabled": True, "folder": "Orders & Receipts"}},
+            read_only=True,
+        )
+
+        # Ensure built-in topic list stays general (no hardcoded patterns topic)
+        self.assertNotIn("patterns", {t["key"] for t in rules.UNIVERSAL_TOPIC_SPECS})
+
+        def _msg(
+            uid: int,
+            name: str,
+            email_addr: str,
+            subj: str,
+            is_unread: int = 0,
+            has_unsub: bool = False,
+            att_names: list[str] | None = None,
+            att_exts: list[str] | None = None,
+        ) -> dict[str, object]:
+            dom = email_addr.split("@", 1)[1]
+            root = ".".join(dom.split(".")[-2:])
+            return {
+                "folder": "INBOX",
+                "uid": uid,
+                "sender_name": name,
+                "sender_email": email_addr,
+                "sender_domain": dom,
+                "root_domain": root,
+                "subject": subj,
+                "date_utc": "2026-12-01T12:00:00+00:00",
+                "is_unread": is_unread,
+                "is_flagged": 0,
+                "unsub_http_urls": '["https://example.com/unsub"]' if has_unsub else "[]",
+                "unsub_mailto_urls": "[]",
+                "one_click": 1 if has_unsub else 0,
+                "has_attachments": 1 if att_names else 0,
+                "attachment_names": json.dumps(att_names or []),
+                "attachment_exts": json.dumps(att_exts or []),
+            }
+
+        msgs = [
+            _msg(1, "Etsy Transactions", "transaction@account.etsy.com", "Download Your Etsy Purchase from QuiltCakes (4185140968)"),
+            _msg(2, "Ravelry Downloads", "downloads@ravelry.com", "ANKESTRICK by fallmasche : your PDF downloads"),
+            _msg(3, "Cotton and Joy", "delivery@shopify.com", "Your patterns are ready to download!"),
+            _msg(4, "SewingSe", "delivery@uplinkly.com", "Your Downloads Are Ready!"),
+            _msg(5, "Local Guild", "guild@example.org", "December Block of the Month pattern", att_names=["bom.pdf"], att_exts=[".pdf"]),
+            # Should NOT route to Saved/Patterns:
+            _msg(6, "Etsy Transactions", "transaction@account.etsy.com", "Your Etsy Purchase from CupCakeMugs (4263944499)"),
+            _msg(7, "MonkeyBean Photos", "notifications@pixiesetmail.com", "Your Photos for Harp Christmas Truck 2018 are ready for download"),
+            _msg(8, "Apple", "no_reply@email.apple.com", "Your recent download with your Apple Account"),
+            _msg(9, "Cotton and Joy", "requests@judge.me", "Hi Stephenie, share your thoughts about Cozy Village Quilt Pattern (Download)", has_unsub=True),
+            _msg(10, "Quilt Shop", "info@news.quiltshop.example", "Flash Sale! Digital PDF patterns 50% off!", has_unsub=True),
+        ]
+
+        ev = rules.evaluate_rules(msgs, merged, "INBOX")
+        pat_hits = ev["folder_moves"].get("Saved/Patterns", [])
+        pattern_uids = sorted(it["msg"]["uid"] for it in pat_hits)
+        self.assertEqual(pattern_uids, [1, 2, 3, 4, 5])
+        by_uid_rule = {it["msg"]["uid"]: it["rule_name"] for it in pat_hits}
+        self.assertIn("Delivery Senders", by_uid_rule[2])
+        self.assertIn("Delivery Senders", by_uid_rule[3])
+        self.assertIn("Delivery Senders", by_uid_rule[4])
+        self.assertIn("Subjects", by_uid_rule[1])
+        self.assertIn("Attached Files", by_uid_rule[5])
+
+        # Verify classifier protects digital download senders from Trash suggestions
+        top_senders = [
+            {
+                "sender_email": "hello@indiedownloads.example",
+                "sender_name": "Indie Downloads",
+                "root_domain": "indiedownloads.example",
+                "count": 1,
+                "unread_count": 1,
+                "one_click": True,
+                "has_list_id": False,
+                "unsub_http_urls": ["https://indiedownloads.example/unsub"],
+                "sample_subjects": ["Your patterns are ready to download!"],
+            }
+        ]
+        suggs = rules.classify_unmatched_senders(top_senders, {}, folder_prefix="Saved")
+        self.assertNotIn("trash", suggs[0]["suggested_action"])
+
+        # Verify Web UI HTML renders new attachment editor inputs
+        html = web_ui._build_html_page("tok-attach")
+        self.assertIn("editRuleHasAttachments", html)
+        self.assertIn("editRuleAttachExts", html)
+
+    def test_extract_and_export_pattern_attachments(self) -> None:
+        from email.message import EmailMessage
+        import icloud_mail
+
+        def _build_raw(subj: str, attachments: list[tuple[str, str, str, bytes]], body: str = "") -> bytes:
+            m = EmailMessage()
+            m["From"] = "designer@quilt.example"
+            m["To"] = "user@example.com"
+            m["Subject"] = subj
+            m.set_content(body or "Thanks for your pattern order!")
+            for fname, maintype, subtype, payload in attachments:
+                m.add_attachment(payload, maintype=maintype, subtype=subtype, filename=fname)
+            return m.as_bytes()
+
+        pdf_bytes = b"%PDF-1.4\npattern-content-1"
+        raw_map = {
+            1: _build_raw("Cozy Quilt PDF", [("../evil/cozy_quilt.pdf", "application", "pdf", pdf_bytes)]),
+            2: _build_raw("Duplicate Copy", [("cozy_quilt_copy.pdf", "application", "pdf", pdf_bytes)]),
+            3: _build_raw("Same Name Diff Content", [("cozy_quilt.pdf", "application", "pdf", b"%PDF-1.4\npattern-content-2")]),
+            4: _build_raw("Ignore EXE", [("setup.exe", "application", "octet-stream", b"MZ")]),
+            5: _build_raw(
+                "Etsy Link Only",
+                [],
+                body="Download here: https://www.etsy.com/your/purchases/12345/download",
+            ),
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "Patterns"
+            dry = icloud_mail.plan_and_export_attachments(
+                raw_map, dest, {".pdf", ".zip"}, execute=False
+            )
+            self.assertEqual(len(dry["saved"]), 2)
+            self.assertEqual(len(dry["skipped_duplicates"]), 1)
+            self.assertEqual(len(dry["link_only_messages"]), 1)
+            self.assertFalse(dest.exists())
+
+            done = icloud_mail.plan_and_export_attachments(
+                raw_map, dest, {".pdf", ".zip"}, execute=True
+            )
+            self.assertEqual(len(done["saved"]), 2)
+            files = sorted(p.name for p in dest.iterdir())
+            self.assertEqual(len(files), 2)
+            self.assertEqual(files[0], "cozy_quilt.pdf")
+            self.assertTrue(files[1].startswith("cozy_quilt_") and files[1].endswith(".pdf"))
+            self.assertEqual(len(done["skipped_duplicates"]), 1)
+            self.assertEqual(len(done["link_only_messages"]), 1)
+
+    def test_ai_assist_context_prompt_preview_apply_and_mocked_gemini(self) -> None:
+        import ai_assist
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "mail.db"
+            conn = db.init_db(db_path)
+            try:
+                db.upsert_folder(conn, "INBOX", 10, "", 2, "2026-12-20T00:00:00+00:00")
+                db.upsert_folder(conn, "OldFolder", 11, "", 1, "2026-12-20T00:00:00+00:00")
+                db.upsert_messages(
+                    conn,
+                    [
+                        {
+                            "folder": "INBOX",
+                            "uid": 1,
+                            "message_id": "<m1@ex>",
+                            "from_raw": "Craft Shop <hello@craft.example>",
+                            "sender_name": "Craft Shop",
+                            "sender_email": "hello@craft.example",
+                            "sender_domain": "craft.example",
+                            "root_domain": "craft.example",
+                            "to_raw": "u@ex.com",
+                            "subject": "Your pattern PDF is ready",
+                            "date_raw": "",
+                            "date_utc": "2026-12-10T10:00:00+00:00",
+                            "internal_date": "",
+                            "size_bytes": 12000,
+                            "flags": "\\Seen",
+                            "is_unread": 0,
+                            "is_flagged": 0,
+                            "list_unsubscribe_raw": "",
+                            "unsub_http_urls": "[]",
+                            "unsub_mailto_urls": "[]",
+                            "one_click": 0,
+                            "list_id": "",
+                            "precedence": "",
+                            "has_attachments": 1,
+                            "attachment_names": '["quilt.pdf"]',
+                            "attachment_exts": '[".pdf"]',
+                        },
+                        {
+                            "folder": "INBOX",
+                            "uid": 2,
+                            "message_id": "<m2@ex>",
+                            "from_raw": "Craft Shop <hello@craft.example>",
+                            "sender_name": "Craft Shop",
+                            "sender_email": "hello@craft.example",
+                            "sender_domain": "craft.example",
+                            "root_domain": "craft.example",
+                            "to_raw": "u@ex.com",
+                            "subject": "Download your pattern order",
+                            "date_raw": "",
+                            "date_utc": "2026-12-11T10:00:00+00:00",
+                            "internal_date": "",
+                            "size_bytes": 12000,
+                            "flags": "",
+                            "is_unread": 1,
+                            "is_flagged": 0,
+                            "list_unsubscribe_raw": "",
+                            "unsub_http_urls": "[]",
+                            "unsub_mailto_urls": "[]",
+                            "one_click": 0,
+                            "list_id": "",
+                            "precedence": "",
+                            "has_attachments": 0,
+                            "attachment_names": "[]",
+                            "attachment_exts": "[]",
+                        },
+                    ],
+                )
+                ctx = ai_assist.build_rule_assistant_context(
+                    conn, {"folder_prefix": "Saved"}, {}, folder="INBOX"
+                )
+                self.assertEqual(ctx["stats"]["total_messages"], 2)
+                self.assertEqual(ctx["attachment_summary"]["messages_with_attachments_sampled"], 1)
+                prompt = ai_assist.render_rule_assistant_prompt(ctx, user_goal="Save craft patterns")
+                self.assertIn("Save craft patterns", prompt)
+                self.assertIn("quilt.pdf", prompt)
+
+                fenced = """```json
+                {
+                  "explanation": "Files craft patterns safely",
+                  "folder_rules": [
+                    {
+                      "name": "Craft Patterns",
+                      "target_folder": "Saved/Patterns",
+                      "read_only": true,
+                      "subject_contains": ["pattern"]
+                    }
+                  ],
+                  "trash_rules": [],
+                  "vip_subject_keywords": ["Your pattern PDF is ready"],
+                  "legacy_folder_map": {"OldFolder": "Saved/Archive"}
+                }
+                ```"""
+                prop = ai_assist.parse_rule_proposal(fenced)
+                self.assertTrue(prop["folder_rules"][0]["name"].startswith("Custom: "))
+                msgs = db.get_messages_for_folder(conn, "INBOX")
+                prev = ai_assist.preview_rule_proposal(prop, msgs, existing_rules={}, source_folder="INBOX")
+                fp = prev["folder_rule_previews"][0]
+                self.assertEqual(fp["read_matches"], 1)
+                self.assertEqual(fp["all_matches"], 2)
+
+                next_rules, next_cfg = ai_assist.apply_rule_proposal(
+                    {"folder_rules": [{"name": "[Person] Mom", "target_folder": "Saved/People/Mom", "sender_emails": ["mom@ex.com"]}]},
+                    {},
+                    prop,
+                )
+                self.assertEqual(next_rules["folder_rules"][0]["name"], "[Person] Mom")
+                self.assertEqual(next_rules["folder_rules"][1]["name"], "Custom: Craft Patterns")
+                self.assertIn("your pattern pdf is ready", next_rules["vip_allowlist"]["subject_keywords"])
+                self.assertEqual(next_cfg["legacy_folder_map"]["OldFolder"], "Saved/Archive")
+
+                # Mock Gemini API response
+                fake_resp_body = json.dumps(
+                    {"candidates": [{"content": {"parts": [{"text": fenced}]}}]}
+                ).encode("utf-8")
+
+                class _FakeResp:
+                    def read(self) -> bytes:
+                        return fake_resp_body
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *a: object) -> None:
+                        return None
+
+                with mock.patch("urllib.request.urlopen", return_value=_FakeResp()) as m_open:
+                    gem_prop = ai_assist.call_gemini_rule_assistant(
+                        "fake-key", ctx, [{"role": "user", "text": "Save craft patterns"}]
+                    )
+                    self.assertEqual(gem_prop["folder_rules"][0]["name"], "Custom: Craft Patterns")
+                    req_obj = m_open.call_args[0][0]
+                    self.assertEqual(req_obj.get_header("X-goog-api-key"), "fake-key")
+                    self.assertNotIn("fake-key", req_obj.full_url)
+            finally:
+                conn.close()
+
+    def test_sweep_folders_cli_and_web_ui_assist_sweep_apis(self) -> None:
+        import icloud_mail
+
+        sample_folders = [
+            {"name": "INBOX", "special_use": ""},
+            {"name": "Saved", "special_use": ""},
+            {"name": "Saved/Medical", "special_use": ""},
+            {"name": "Sent Messages", "special_use": "\\Sent"},
+            {"name": "Deleted Messages", "special_use": "\\Trash"},
+            {"name": "Notes", "special_use": ""},
+            {"name": "quilting", "special_use": ""},
+            {"name": "quilting/2026", "special_use": ""},
+            {"name": "Patterns", "special_use": ""},
+        ]
+        targets = icloud_mail.select_sweep_folders(sample_folders, folder_prefix="Saved")
+        self.assertEqual(targets, ["quilting/2026", "Patterns", "quilting"])
+
+        inc = icloud_mail.select_sweep_folders(
+            sample_folders, folder_prefix="Saved", include_folders=["Patterns"]
+        )
+        self.assertEqual(inc, ["Patterns"])
+
+        exc = icloud_mail.select_sweep_folders(
+            sample_folders, folder_prefix="Saved", exclude_folders=["quilting/2026"]
+        )
+        self.assertEqual(exc, ["Patterns", "quilting"])
+
+        msg_unmatched = [
+            {
+                "folder": "quilting",
+                "uid": 10,
+                "sender_email": "friend@ex.com",
+                "subject": "Quilt swap",
+                "is_unread": 1,
+                "is_flagged": 0,
+            }
+        ]
+        p_keep = icloud_mail.plan_legacy_folder_migration(
+            msg_unmatched, {}, "quilting", folder_prefix="Saved",
+            custom_map={"quilting": "keep"}, default_fallback_to_saved=True,
+        )
+        self.assertEqual(p_keep["total_folder_moves"], 0)
+        self.assertEqual(p_keep["unmatched_remaining"], 1)
+
+        p_fb = icloud_mail.plan_legacy_folder_migration(
+            msg_unmatched, {}, "quilting", folder_prefix="Saved",
+            custom_map={}, default_fallback_to_saved=True,
+        )
+        self.assertEqual(p_fb["total_folder_moves"], 1)
+        self.assertIn("Saved/quilting", p_fb["folder_moves"])
+
+        # CLI smoke checks (assist + sweep --offline-only) + Web UI API tests
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_p = td_path / "mail_cache.db"
+            cfg_p = td_path / "config.json"
+            rules_p = td_path / "rules.json"
+            prop_p = td_path / "prop.json"
+            cfg_p.write_text(json.dumps({"folder_prefix": "Saved"}), encoding="utf-8")
+            rules_p.write_text(json.dumps(rules.DEFAULT_RULES_TEMPLATE), encoding="utf-8")
+            prop_p.write_text(
+                json.dumps(
+                    {
+                        "explanation": "Save guild emails",
+                        "folder_rules": [
+                            {
+                                "name": "Guild",
+                                "target_folder": "Saved/Guild",
+                                "subject_contains": ["guild"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c = db.init_db(db_p)
+            try:
+                db.upsert_folder(c, "INBOX", 1, "", 1, "2026-12-20T00:00:00+00:00")
+                db.upsert_folder(c, "Patterns", 2, "", 1, "2026-12-20T00:00:00+00:00")
+                db.upsert_messages(
+                    c,
+                    [
+                        {
+                            "folder": "INBOX",
+                            "uid": 1,
+                            "message_id": "<g1@guild.example>",
+                            "from_raw": "Guild <info@guild.example>",
+                            "sender_name": "Guild",
+                            "sender_email": "info@guild.example",
+                            "sender_domain": "guild.example",
+                            "root_domain": "guild.example",
+                            "to_raw": "u@ex.com",
+                            "subject": "December guild meeting",
+                            "date_raw": "",
+                            "date_utc": "2026-12-10T00:00:00+00:00",
+                            "internal_date": "",
+                            "size_bytes": 500,
+                            "flags": "\\Seen",
+                            "is_unread": 0,
+                            "is_flagged": 0,
+                            "list_unsubscribe_raw": "",
+                            "unsub_http_urls": "[]",
+                            "unsub_mailto_urls": "[]",
+                            "one_click": 0,
+                            "list_id": "",
+                            "precedence": "",
+                        },
+                        {
+                            "folder": "Patterns",
+                            "uid": 2,
+                            "message_id": "<p1@pat.example>",
+                            "from_raw": "Shop <shop@pat.example>",
+                            "sender_name": "Shop",
+                            "sender_email": "shop@pat.example",
+                            "sender_domain": "pat.example",
+                            "root_domain": "pat.example",
+                            "to_raw": "u@ex.com",
+                            "subject": "Star pattern",
+                            "date_raw": "",
+                            "date_utc": "2026-12-10T00:00:00+00:00",
+                            "internal_date": "",
+                            "size_bytes": 500,
+                            "flags": "\\Seen",
+                            "is_unread": 0,
+                            "is_flagged": 0,
+                            "list_unsubscribe_raw": "",
+                            "unsub_http_urls": "[]",
+                            "unsub_mailto_urls": "[]",
+                            "one_click": 0,
+                            "list_id": "",
+                            "precedence": "",
+                        },
+                    ],
+                )
+            finally:
+                c.close()
+
+            cli = SCRIPTS_DIR / "icloud_mail.py"
+            r_ast = subprocess.run(
+                [sys.executable, str(cli), "--data-dir", str(td_path), "assist", "--format", "prompt"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ast.returncode, 0, r_ast.stderr)
+            self.assertIn("Custom Rule Assistant", r_ast.stdout)
+
+            r_imp = subprocess.run(
+                [sys.executable, str(cli), "--data-dir", str(td_path), "assist", "--import-proposal", str(prop_p), "--execute"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_imp.returncode, 0, r_imp.stderr)
+            saved_r = json.loads(rules_p.read_text(encoding="utf-8"))
+            self.assertTrue(any(fr["name"] == "Custom: Guild" for fr in saved_r["folder_rules"]))
+
+            r_swp = subprocess.run(
+                [sys.executable, str(cli), "--data-dir", str(td_path), "sweep", "--offline-only", "--fallback-to-saved"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_swp.returncode, 0, r_swp.stderr)
+            self.assertIn("Saved/Patterns", r_swp.stdout)
+
+            # Verify Web UI HTML renders new AI assistant and sweep controls cleanly
+            html = web_ui._build_html_page("tok-ui-check")
+            self.assertIn("AI Custom-Rule Assistant", html)
+            self.assertIn("openSweepBtn", html)
+            self.assertIn("sweepModal", html)
+
+            # HTTP API test for /api/sweep/folders, /api/assist/prompt, /api/assist/preview, /api/assist/apply
+            srv, url, tok = web_ui.start_ui_server(
+                data_dir=td_path,
+                db_path=db_p,
+                config_path=cfg_p,
+                rules_path=rules_p,
+                cli_script_path=cli,
+                port=0,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = url.split("/?token=", 1)[0]
+            try:
+                # CSRF rejection check
+                req_no_csrf = urllib.request.Request(
+                    f"{base}/api/assist/prompt",
+                    data=json.dumps({"folder": "INBOX"}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_no_csrf, timeout=5)
+                self.assertEqual(ctx_err.exception.code, 403)
+
+                headers = {"Content-Type": "application/json", "X-CSRF-Token": tok}
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/sweep/folders", headers=headers), timeout=5
+                ) as r:
+                    sw_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual([f["name"] for f in sw_data["folders"]], ["Patterns"])
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/assist/prompt",
+                        data=json.dumps({"folder": "INBOX", "goal": "Organize guild"}).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    ),
+                    timeout=5,
+                ) as r:
+                    pr_data = json.loads(r.read().decode("utf-8"))
+                self.assertIn("Organize guild", pr_data["prompt"])
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/assist/preview",
+                        data=json.dumps(
+                            {
+                                "folder": "INBOX",
+                                "proposal_text": json.dumps(
+                                    {"folder_rules": [{"name": "Guild2", "target_folder": "Saved/Guild2", "subject_contains": ["guild"]}]}
+                                ),
+                            }
+                        ).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    ),
+                    timeout=5,
+                ) as r:
+                    pv_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(pv_data["preview"]["folder_rule_previews"][0]["all_matches"], 1)
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/assist/apply",
+                        data=json.dumps(
+                            {"proposal": pv_data["proposal"], "selected_folder_indices": [0]}
+                        ).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    ),
+                    timeout=5,
+                ) as r:
+                    ap_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(ap_data["added_folder_rules"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

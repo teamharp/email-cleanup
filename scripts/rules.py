@@ -1234,6 +1234,42 @@ def _has_any_unsubscribe(msg: dict[str, Any]) -> bool:
     return http_raw not in ("", "[]") or mailto_raw not in ("", "[]")
 
 
+def _parse_json_str_list(val: Any) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw or raw in ("[]", "null"):
+            return []
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+    return []
+
+
+def _message_has_attachments(msg: dict[str, Any]) -> bool:
+    if int(msg.get("has_attachments") or 0) == 1:
+        return True
+    return bool(_parse_json_str_list(msg.get("attachment_names")))
+
+
+def _message_attachment_exts(msg: dict[str, Any]) -> set[str]:
+    exts: set[str] = set()
+    for e in _parse_json_str_list(msg.get("attachment_exts")):
+        low = e.lower()
+        exts.add(low if low.startswith(".") else "." + low)
+    for nm in _parse_json_str_list(msg.get("attachment_names")):
+        ext = Path(nm).suffix.lower()
+        if ext:
+            exts.add(ext)
+    return exts
+
+
 def is_bulk_or_automated_message(msg: dict[str, Any]) -> bool:
     """Return True if headers or sender address indicate automated, bulk, or marketing mail."""
     if _has_any_unsubscribe(msg) or int(msg.get("one_click") or 0) == 1:
@@ -1303,6 +1339,12 @@ def _rule_matches_message(
     unread_only = bool(rule.get("unread_only", False))
     read_only = False if ignore_read_only else bool(rule.get("read_only", False))
     has_unsubscribe = rule.get("has_unsubscribe")
+    has_attachments = rule.get("has_attachments")
+    attachment_extensions = [
+        (str(x).strip().lower() if str(x).strip().startswith(".") else "." + str(x).strip().lower())
+        for x in (rule.get("attachment_extensions") or [])
+        if str(x).strip()
+    ]
     sent_contact_only = bool(rule.get("sent_contact_only", False))
 
     has_criteria = any(
@@ -1319,6 +1361,8 @@ def _rule_matches_message(
             unread_only,
             read_only,
             has_unsubscribe is not None,
+            has_attachments is not None,
+            attachment_extensions,
             sent_contact_only,
         ]
     )
@@ -1383,6 +1427,16 @@ def _rule_matches_message(
     if has_unsubscribe is not None:
         msg_has_unsub = _has_any_unsubscribe(msg)
         if bool(has_unsubscribe) != msg_has_unsub:
+            return False
+
+    if has_attachments is not None:
+        msg_has_att = _message_has_attachments(msg)
+        if bool(has_attachments) != msg_has_att:
+            return False
+
+    if attachment_extensions:
+        msg_exts = _message_attachment_exts(msg)
+        if not msg_exts or not any(ext in msg_exts for ext in attachment_extensions):
             return False
 
     return True
@@ -1844,7 +1898,7 @@ _MARKETING_SUBJ_RE = re.compile(
 )
 
 _TRANSACTIONAL_KEEP_SUBJ_RE = re.compile(
-    r"\b(?:order\s*#|order\s+(?:confirm(?:ed|ation)|shipped|received|receipt|update|executed)|receipt|invoice|statement|appointment|reservation|itinerary|e-?ticket|policy|claim|form\s+1099|1099-[a-z]{1,4}|w-2|tax|estimate|work\s+order|proposal|docusign|prescription|espp|shares?\s+purchased|trade\s+confirmation|dividend|brokerage|401\(?k\)?|payment\s+(?:received|scheduled|processed|confirmation|reminder)|personal\s+information|privacy\s+(?:policy|notice|update)|terms\s+of\s+(?:service|use)|security\s+alert|new\s+(?:login|sign-in|device)|scheduled\s+for\s+deletion|account\s+deletion|important\s+(?:notice|notification))\b",
+    r"\b(?:order\s*#|order\s+(?:confirm(?:ed|ation)|shipped|received|receipt|update|executed)|receipt|invoice|statement|appointment|reservation|itinerary|e-?ticket|policy|claim|form\s+1099|1099-[a-z]{1,4}|w-2|tax|estimate|work\s+order|proposal|docusign|prescription|espp|shares?\s+purchased|trade\s+confirmation|dividend|brokerage|401\(?k\)?|payment\s+(?:received|scheduled|processed|confirmation|reminder)|personal\s+information|privacy\s+(?:policy|notice|update)|terms\s+of\s+(?:service|use)|security\s+alert|new\s+(?:login|sign-in|device)|scheduled\s+for\s+deletion|account\s+deletion|important\s+(?:notice|notification)|download\s+your\s+etsy\s+purchase|(?:patterns?|downloads?|files?)\s+(?:is|are)\s+ready|ready\s+(?:to|for)\s+download|your\s+pdf\s+downloads?|(?:instant|digital)\s+(?:pattern\s+)?download|pattern\s+that\s+you(?:'ve|’ve|\s+have)\s+purchased)\b",
     re.IGNORECASE,
 )
 

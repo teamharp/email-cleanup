@@ -6,6 +6,7 @@ import email
 import email.header
 import email.policy
 import email.utils
+import hashlib
 import html
 import imaplib
 import json
@@ -13,6 +14,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.parse
 from datetime import timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -142,8 +144,15 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+DEFAULT_EXPORT_ATTACHMENT_EXTS: tuple[str, ...] = (
+    ".pdf",
+    ".zip",
+)
+
+_INLINE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".cid"}
+
 FETCH_FIELDS = (
-    "(UID FLAGS RFC822.SIZE INTERNALDATE "
+    "(UID FLAGS RFC822.SIZE INTERNALDATE BODYSTRUCTURE "
     "BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID "
     "LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE AUTO-SUBMITTED)])"
 )
@@ -715,6 +724,352 @@ def _parse_date_utc(date_raw: str) -> str:
         return ""
 
 
+def _decode_attachment_filename(raw_name: str) -> str:
+    """Decode RFC 2047 (=?...?=) or RFC 2231 (utf-8''...) attachment filenames."""
+    name = str(raw_name or "").strip()
+    if not name:
+        return ""
+    if "=?" in name:
+        name = _decode_header_fallback(name).strip()
+    elif "''" in name and re.match(r"^[a-z0-9_.-]+'[a-z0-9_-]*'", name, re.IGNORECASE):
+        try:
+            charset, rest = name.split("'", 1)
+            _lang, encoded = rest.split("'", 1)
+            enc = charset.strip() or "utf-8"
+            name = urllib.parse.unquote(encoded, encoding=enc, errors="replace").strip()
+        except Exception:
+            pass
+    # Strip any embedded directory separators for consistent extension/display matching
+    name = name.replace("\\", "/").split("/")[-1].strip()
+    return name
+
+
+def _parse_imap_sexp(data: bytes, start: int = 0) -> tuple[Any, int]:
+    """Parse an IMAP parenthesized S-expression starting at index `start`."""
+    n = len(data)
+
+    def _skip_ws(pos: int) -> int:
+        while pos < n and data[pos] in b" \t\r\n":
+            pos += 1
+        return pos
+
+    def _parse_val(pos: int) -> tuple[Any, int]:
+        pos = _skip_ws(pos)
+        if pos >= n:
+            return None, pos
+        ch = data[pos]
+        if ch == ord("("):
+            pos += 1
+            items: list[Any] = []
+            while pos < n:
+                pos = _skip_ws(pos)
+                if pos >= n:
+                    break
+                if data[pos] == ord(")"):
+                    return items, pos + 1
+                val, next_pos = _parse_val(pos)
+                if next_pos == pos:
+                    break
+                items.append(val)
+                pos = next_pos
+            return items, pos
+        if ch == ord('"'):
+            pos += 1
+            buf = bytearray()
+            while pos < n:
+                c = data[pos]
+                if c == ord("\\") and pos + 1 < n:
+                    pos += 1
+                    buf.append(data[pos])
+                    pos += 1
+                    continue
+                if c == ord('"'):
+                    return buf.decode("utf-8", errors="replace"), pos + 1
+                buf.append(c)
+                pos += 1
+            return buf.decode("utf-8", errors="replace"), pos
+        end = pos
+        while end < n and data[end] not in b" \t\r\n()":
+            end += 1
+        tok = data[pos:end].decode("utf-8", errors="replace")
+        if tok.upper() == "NIL":
+            return None, end
+        return tok, end
+
+    return _parse_val(start)
+
+
+def _extract_param_map(param_list: Any) -> dict[str, str]:
+    """Convert flat IMAP parameter list ['key', 'val', ...] to lowercase dict."""
+    out: dict[str, str] = {}
+    if not isinstance(param_list, list):
+        return out
+    for i in range(0, len(param_list) - 1, 2):
+        k = param_list[i]
+        v = param_list[i + 1]
+        if isinstance(k, str) and isinstance(v, str):
+            out[k.strip().lower()] = v
+    return out
+
+
+def _collect_bodystructure_filenames(node: Any, out: list[str]) -> None:
+    """Recursively collect attachment filenames from a parsed IMAP BODYSTRUCTURE node."""
+    if not isinstance(node, list) or not node:
+        return
+
+    # Multipart nodes start with one or more child part lists followed by subtype string
+    if isinstance(node[0], list):
+        for child in node:
+            if isinstance(child, list):
+                _collect_bodystructure_filenames(child, out)
+            else:
+                break
+        return
+
+    media_type = str(node[0] or "").strip().lower()
+    media_subtype = str(node[1] or "").strip().lower() if len(node) > 1 and isinstance(node[1], str) else ""
+    params = _extract_param_map(node[2]) if len(node) > 2 else {}
+
+    # For basic single-part BODYSTRUCTURE:
+    # text/* has 10 fields (lines at [7], md5 [8], disposition [9])
+    # message/rfc822 has 11 fields (envelope [7], body [8], lines [9], md5 [10], disposition [11])
+    # other single parts have 8 fields (md5 [7], disposition [8])
+    disp_idx = 8
+    if media_type == "text":
+        disp_idx = 9
+    elif media_type == "message" and media_subtype == "rfc822":
+        disp_idx = 11
+
+    disp_node = node[disp_idx] if len(node) > disp_idx else None
+    disp_type = ""
+    disp_params: dict[str, str] = {}
+    if isinstance(disp_node, list) and disp_node:
+        if isinstance(disp_node[0], str):
+            disp_type = disp_node[0].strip().lower()
+        if len(disp_node) > 1 and isinstance(disp_node[1], list):
+            disp_params = _extract_param_map(disp_node[1])
+
+    # Fallback scan for a disposition tuple in case server includes/omits optional md5
+    if not disp_type:
+        for tail in node[7:]:
+            if isinstance(tail, list) and len(tail) >= 1 and isinstance(tail[0], str):
+                cand = tail[0].strip().lower()
+                if cand in {"attachment", "inline"}:
+                    disp_type = cand
+                    if len(tail) > 1 and isinstance(tail[1], list):
+                        disp_params = _extract_param_map(tail[1])
+                    break
+
+    raw_fname = ""
+    if disp_type == "attachment":
+        raw_fname = (
+            disp_params.get("filename")
+            or disp_params.get("filename*")
+            or params.get("name")
+            or params.get("name*")
+            or ""
+        )
+    else:
+        if media_type in {"text"} and media_subtype in {"plain", "html"}:
+            return
+        cand_name = (
+            params.get("name")
+            or params.get("name*")
+            or disp_params.get("filename")
+            or disp_params.get("filename*")
+            or ""
+        )
+        if cand_name:
+            decoded_cand = _decode_attachment_filename(cand_name)
+            ext = Path(decoded_cand).suffix.lower()
+            if media_type == "image" and ext in _INLINE_IMAGE_EXTS:
+                return
+            raw_fname = cand_name
+
+    # Also recurse into embedded message/rfc822 body if present
+    if media_type == "message" and media_subtype == "rfc822" and len(node) > 8 and isinstance(node[8], list):
+        _collect_bodystructure_filenames(node[8], out)
+
+    if raw_fname:
+        cleaned = _decode_attachment_filename(raw_fname)
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+
+
+def parse_bodystructure_attachments(meta_bytes: bytes) -> list[str]:
+    """Extract unique attachment filenames from IMAP FETCH metadata containing BODYSTRUCTURE."""
+    if not meta_bytes:
+        return []
+    m = re.search(rb"\bBODYSTRUCTURE\s*\(", meta_bytes, re.IGNORECASE)
+    if not m:
+        return []
+    try:
+        tree, _ = _parse_imap_sexp(meta_bytes, m.end() - 1)
+    except Exception:
+        return []
+    names: list[str] = []
+    _collect_bodystructure_filenames(tree, names)
+    return names
+
+
+def extract_attachment_extensions(names: list[str]) -> list[str]:
+    """Return sorted unique lowercased dot-prefixed extensions from attachment filenames."""
+    exts: set[str] = set()
+    for name in names:
+        ext = Path(str(name or "").strip()).suffix.lower()
+        if ext and len(ext) <= 12 and re.match(r"^\.[a-z0-9]+$", ext):
+            exts.add(ext)
+    return sorted(exts)
+
+
+def parse_bodystructure_response(raw_data: list[Any]) -> list[dict[str, Any]]:
+    """Parse UID FETCH ... (UID BODYSTRUCTURE) response into attachment metadata rows."""
+    by_uid: dict[int, dict[str, Any]] = {}
+    if not raw_data:
+        return []
+    idx = 0
+    total = len(raw_data)
+    while idx < total:
+        item = raw_data[idx]
+        if isinstance(item, bytes):
+            meta_bytes = item
+            idx += 1
+        elif isinstance(item, tuple):
+            parts: list[bytes] = []
+            while idx < total and isinstance(raw_data[idx], tuple):
+                t = raw_data[idx]
+                if len(t) >= 1 and isinstance(t[0], bytes):
+                    parts.append(t[0])
+                if len(t) >= 2 and isinstance(t[1], bytes):
+                    parts.append(b'"' + t[1].replace(b'\\', b'\\\\').replace(b'"', b'\\"') + b'"')
+                idx += 1
+            if idx < total and isinstance(raw_data[idx], bytes):
+                parts.append(raw_data[idx])
+                idx += 1
+            meta_bytes = b" ".join(parts)
+        else:
+            idx += 1
+            continue
+        uid_match = _UID_RE.search(meta_bytes)
+        if not uid_match:
+            continue
+        uid = int(uid_match.group(1))
+        names = parse_bodystructure_attachments(meta_bytes)
+        exts = extract_attachment_extensions(names)
+        by_uid[uid] = {
+            "uid": uid,
+            "has_attachments": 1 if names else 0,
+            "attachment_names": json.dumps(names),
+            "attachment_exts": json.dumps(exts),
+        }
+    return list(by_uid.values())
+
+
+def _sanitize_attachment_filename(filename: str) -> str:
+    """Sanitize an attachment filename to prevent path traversal or unsafe characters."""
+    cleaned = _decode_attachment_filename(filename)
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", cleaned).strip(" .")
+    if not cleaned:
+        cleaned = "attachment.bin"
+    return cleaned
+
+
+def extract_attachments_from_raw_email(
+    raw_bytes: bytes,
+    allowed_extensions: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract matching file attachments from raw RFC 5322 bytes using stdlib email."""
+    if not raw_bytes:
+        return []
+    norm_allowed = (
+        {
+            (e.strip().lower() if e.strip().startswith(".") else "." + e.strip().lower())
+            for e in allowed_extensions
+            if e and e.strip()
+        }
+        if allowed_extensions is not None
+        else None
+    )
+    try:
+        msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    except Exception:
+        msg = email.message_from_bytes(raw_bytes, policy=email.policy.compat32)
+
+    results: list[dict[str, Any]] = []
+    parts = list(msg.walk()) if msg.is_multipart() else [msg]
+    for part in parts:
+        if part.is_multipart():
+            continue
+        disp = str(part.get_content_disposition() or "").strip().lower()
+        raw_name = part.get_filename()
+        if not raw_name:
+            continue
+        ctype = (part.get_content_type() or "").strip().lower()
+        safe_name = _sanitize_attachment_filename(str(raw_name))
+        ext = Path(safe_name).suffix.lower()
+        if disp != "attachment":
+            if ctype in {"text/plain", "text/html"}:
+                continue
+            if ctype.startswith("image/") and ext in _INLINE_IMAGE_EXTS:
+                continue
+        if norm_allowed is not None and ext not in norm_allowed:
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        digest = hashlib.sha256(payload).hexdigest()
+        results.append(
+            {
+                "filename": safe_name,
+                "ext": ext,
+                "data": payload,
+                "size_bytes": len(payload),
+                "sha256": digest,
+            }
+        )
+    return results
+
+
+_DOWNLOAD_LINK_RE = re.compile(
+    r"https?://[^\s\"'<>]*(?:download|files?|patterns?|etsy\.com/your/purchases|ravelry\.com/download|sendowl|payhip|gumroad|fetchapp|skypilot|uplinkly|shopify\.com)[^\s\"'<>]*",
+    re.IGNORECASE,
+)
+
+
+def extract_download_links_from_raw_email(raw_bytes: bytes, max_links: int = 10) -> list[str]:
+    """Return probable download URLs found inside a raw email (used to report link-based deliveries)."""
+    if not raw_bytes:
+        return []
+    try:
+        msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    except Exception:
+        msg = email.message_from_bytes(raw_bytes, policy=email.policy.compat32)
+    chunks: list[str] = []
+    for part in (msg.walk() if msg.is_multipart() else [msg]):
+        if part.is_multipart():
+            continue
+        ctype = (part.get_content_type() or "").lower()
+        if ctype in {"text/plain", "text/html"}:
+            payload = part.get_payload(decode=True)
+            if payload:
+                charset = part.get_content_charset() or "utf-8"
+                try:
+                    chunks.append(payload.decode(charset, errors="replace"))
+                except LookupError:
+                    chunks.append(payload.decode("utf-8", errors="replace"))
+    joined = "\n".join(chunks)
+    seen: set[str] = set()
+    links: list[str] = []
+    for m in _DOWNLOAD_LINK_RE.finditer(joined):
+        url = html.unescape(m.group(0)).rstrip(".,;)")
+        if url and url not in seen:
+            seen.add(url)
+            links.append(url)
+            if len(links) >= max_links:
+                break
+    return links
+
+
 def parse_raw_headers(
     uid: int, meta_bytes: bytes, header_bytes: bytes, folder: str
 ) -> dict[str, Any]:
@@ -778,6 +1133,8 @@ def parse_raw_headers(
     )
 
     date_utc = _parse_date_utc(date_raw)
+    att_names = parse_bodystructure_attachments(meta_bytes)
+    att_exts = extract_attachment_extensions(att_names)
 
     return {
         "folder": folder,
@@ -805,11 +1162,21 @@ def parse_raw_headers(
         "precedence": precedence,
         "reply_to": reply_to,
         "auto_submitted": auto_submitted,
+        "has_attachments": 1 if att_names else 0,
+        "attachment_names": json.dumps(att_names),
+        "attachment_exts": json.dumps(att_exts),
     }
 
 
+def _quote_imap_literal_as_string(raw_lit: bytes) -> bytes:
+    """Convert an IMAP literal byte chunk into a quoted string for BODYSTRUCTURE reassembly."""
+    decoded = raw_lit.decode("utf-8", errors="replace")
+    escaped = decoded.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+    return b'"' + escaped.encode("utf-8", errors="replace") + b'"'
+
+
 def parse_fetch_response(raw_data: list[Any], folder: str) -> list[dict[str, Any]]:
-    """Parse imaplib.uid('FETCH', ...) response, handling split trailing UID/FLAGS bytes."""
+    """Parse imaplib.uid('FETCH', ...) response, handling split trailing UID/FLAGS bytes and BODYSTRUCTURE literals."""
     parsed: list[dict[str, Any]] = []
     if not raw_data:
         return parsed
@@ -819,15 +1186,40 @@ def parse_fetch_response(raw_data: list[Any], folder: str) -> list[dict[str, Any
     while idx < total:
         item = raw_data[idx]
         if isinstance(item, tuple) and len(item) >= 2:
-            meta_bytes = item[0] if isinstance(item[0], bytes) else b""
-            header_bytes = item[1] if isinstance(item[1], bytes) else b""
+            meta_parts: list[bytes] = []
+            header_bytes = b""
+            # Accumulate tuples if a literal appeared inside BODYSTRUCTURE before BODY[HEADER.FIELDS ...]
+            while idx < total and isinstance(raw_data[idx], tuple) and len(raw_data[idx]) >= 2:
+                t_meta = raw_data[idx][0] if isinstance(raw_data[idx][0], bytes) else b""
+                t_data = raw_data[idx][1] if isinstance(raw_data[idx][1], bytes) else b""
+                idx += 1
+                if re.search(rb"BODY\[HEADER", t_meta, re.IGNORECASE):
+                    meta_parts.append(t_meta)
+                    header_bytes = t_data
+                    break
+                # Peek ahead: if next tuple is part of the same message (no leading seq FETCH) or
+                # this tuple ends with a BODYSTRUCTURE literal, keep accumulating.
+                next_is_same_msg = (
+                    idx < total
+                    and isinstance(raw_data[idx], tuple)
+                    and len(raw_data[idx]) >= 2
+                    and isinstance(raw_data[idx][0], bytes)
+                    and not re.match(rb"^\d+\s*\(", raw_data[idx][0].lstrip())
+                )
+                if next_is_same_msg:
+                    meta_parts.append(t_meta)
+                    meta_parts.append(_quote_imap_literal_as_string(t_data))
+                    continue
+                meta_parts.append(t_meta)
+                header_bytes = t_data
+                break
+
             # iCloud/Dovecot can emit UID/FLAGS in the trailing bytes element after literal
-            if idx + 1 < total and isinstance(raw_data[idx + 1], bytes):
-                meta_bytes = meta_bytes + b" " + raw_data[idx + 1]
-                idx += 2
-            else:
+            if idx < total and isinstance(raw_data[idx], bytes):
+                meta_parts.append(raw_data[idx])
                 idx += 1
 
+            meta_bytes = b" ".join(meta_parts)
             uid_match = _UID_RE.search(meta_bytes)
             if uid_match:
                 uid = int(uid_match.group(1))
@@ -1352,6 +1744,52 @@ class ICloudIMAPClient:
             if last_err is not None:
                 raise RuntimeError(
                     f"Failed fetching FLAGS batch starting at index {start}: {last_err}"
+                ) from last_err
+
+            all_rows.extend(rows)
+            if pause_s > 0 and (start + batch_size) < total:
+                time.sleep(pause_s)
+
+        return all_rows
+
+    def fetch_bodystructure_batched(
+        self,
+        folder: str,
+        uids: list[int],
+        batch_size: int = 200,
+        pause_s: float = 0.2,
+    ) -> list[dict[str, Any]]:
+        """Fetch UID and BODYSTRUCTURE read-only in batches to backfill attachment metadata."""
+        total = len(uids)
+        if total == 0:
+            return []
+
+        all_rows: list[dict[str, Any]] = []
+        for start in range(0, total, batch_size):
+            batch = uids[start : start + batch_size]
+            uid_set = ",".join(str(u) for u in batch)
+            rows: list[dict[str, Any]] = []
+
+            last_err: Exception | None = None
+            for attempt in range(3):
+                try:
+                    conn = self._require_conn()
+                    status, data = conn.uid("FETCH", uid_set, "(UID BODYSTRUCTURE)")
+                    if status != "OK":
+                        raise RuntimeError(f"UID FETCH BODYSTRUCTURE returned {status}")
+                    rows = parse_bodystructure_response(data or [])
+                    last_err = None
+                    break
+                except (imaplib.IMAP4.abort, OSError, EOFError, RuntimeError) as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        time.sleep(1.0 * (attempt + 1))
+                        self.connect()
+                        self.select_folder(folder, readonly=True)
+
+            if last_err is not None:
+                raise RuntimeError(
+                    f"Failed fetching BODYSTRUCTURE batch starting at index {start}: {last_err}"
                 ) from last_err
 
             all_rows.extend(rows)
