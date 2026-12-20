@@ -2161,6 +2161,29 @@ class TestWebUiServer(unittest.TestCase):
             )
             launcher_txt = launcher_path.read_text(encoding="utf-8")
             self.assertIn(str(cli.resolve()), launcher_txt)
+            self.assertIn("--app=", launcher_txt)
+
+            # 2b. Verify --browser default omits --app= and invalid browser_mode raises ValueError
+            proc_def = subprocess.run(
+                [sys.executable, str(cli), "install-app", "--dest", str(td_path / "DefaultDest"), "--no-icon", "--browser", "default"],
+                cwd="/tmp",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_def.returncode, 0, proc_def.stderr)
+            def_launcher = td_path / "DefaultDest" / "Mail Cleanup.app" / "Contents" / "MacOS" / "mail-cleanup-launcher"
+            self.assertEqual(subprocess.run(["zsh", "-n", str(def_launcher)], capture_output=True).returncode, 0)
+            self.assertNotIn("--app=", def_launcher.read_text(encoding="utf-8"))
+
+            import app_shortcut
+
+            with self.assertRaises(ValueError):
+                app_shortcut.install_macos_app(
+                    script_path=cli,
+                    dest_dir=td_path / "BadDest",
+                    build_icon=False,
+                    browser_mode="bogus",
+                )
 
             # 3. Verify singleton launcher behavior with isolated state dir & echo open command
             env = os.environ.copy()

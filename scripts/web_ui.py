@@ -6774,11 +6774,16 @@ def start_ui_server(
                 if target_key not in target_map:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "target must be 'desktop' or 'applications'"})
                     return
+                browser_mode = str(body.get("browser") or "chrome-app").strip().lower()
+                if browser_mode not in ("chrome-app", "chrome", "default"):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "browser must be 'chrome-app', 'chrome', or 'default'"})
+                    return
                 try:
                     res = install_macos_app(
                         script_path=cli_script_path,
                         dest_dir=target_map[target_key],
                         python_exe=sys.executable,
+                        browser_mode=browser_mode,
                     )
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

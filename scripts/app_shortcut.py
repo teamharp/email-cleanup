@@ -208,7 +208,7 @@ def build_app_icon_icns(out_icns: Path) -> bool:
 def build_info_plist(
     app_name: str,
     bundle_id: str = "com.teamharp.mail-cleanup-ui",
-    version: str = "1.4.0",
+    version: str = "1.4.1",
     has_icon: bool = True,
 ) -> str:
     """Return XML Info.plist content for a background-less launcher app."""
@@ -236,12 +236,21 @@ def build_info_plist(
     )
 
 
+VALID_BROWSER_MODES: tuple[str, ...] = ("chrome-app", "chrome", "default")
+
+
 def build_launcher_script(
     script_path: Path,
     python_exe: str | None = None,
     default_data_dir: Path | None = None,
+    browser_mode: str = "chrome-app",
 ) -> str:
     """Return zsh launcher script that starts `icloud_mail.py ui` as a singleton and opens browser."""
+    mode = str(browser_mode or "chrome-app").strip().lower()
+    if mode not in VALID_BROWSER_MODES:
+        raise ValueError(
+            f"Invalid browser_mode {browser_mode!r}; expected one of {', '.join(VALID_BROWSER_MODES)}."
+        )
     resolved_script = shlex.quote(str(script_path.resolve()))
     preferred_py = shlex.quote(str(python_exe or sys.executable))
     fallback_data = (
@@ -249,6 +258,19 @@ def build_launcher_script(
         if default_data_dir is not None
         else '"$HOME/.local/share/icloud-mail-cleanup"'
     )
+    if mode == "chrome-app":
+        open_body = """  if [[ -d "/Applications/Google Chrome.app" || -d "$HOME/Applications/Google Chrome.app" ]]; then
+    exec /usr/bin/open -na "Google Chrome" --args --app="$target"
+  fi
+  exec /usr/bin/open "$target" """.rstrip()
+    elif mode == "chrome":
+        open_body = """  if [[ -d "/Applications/Google Chrome.app" || -d "$HOME/Applications/Google Chrome.app" ]]; then
+    exec /usr/bin/open -a "Google Chrome" "$target"
+  fi
+  exec /usr/bin/open "$target" """.rstrip()
+    else:
+        open_body = '  exec /usr/bin/open "$target"'
+
     return f"""#!/bin/zsh
 set -euo pipefail
 umask 077
@@ -256,13 +278,20 @@ umask 077
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${{PATH:-}}"
 
 DATA_DIR="${{ICLOUD_CLEANUP_DIR:-{fallback_data}}}"
-OPEN_CMD="${{MAIL_CLEANUP_OPEN_CMD:-/usr/bin/open}}"
 SCRIPT_PATH={resolved_script}
 PREFERRED_PYTHON={preferred_py}
 
 PID_FILE="$DATA_DIR/ui_launcher.pid"
 URL_FILE="$DATA_DIR/ui_launcher.url"
 LOG_FILE="$DATA_DIR/ui.log"
+
+open_url() {{
+  local target="$1"
+  if [[ -n "${{MAIL_CLEANUP_OPEN_CMD:-}}" ]]; then
+    exec "$MAIL_CLEANUP_OPEN_CMD" "$target"
+  fi
+{open_body}
+}}
 
 show_alert() {{
   local msg="$1"
@@ -289,7 +318,7 @@ except Exception:
 finally:
     s.close()
 ' "$OLD_URL" 2>/dev/null; then
-      exec "$OPEN_CMD" "$OLD_URL"
+      open_url "$OLD_URL"
     fi
   fi
 fi
@@ -345,7 +374,7 @@ fi
 print -r -- "$URL" > "$URL_FILE"
 chmod 600 "$URL_FILE"
 
-exec "$OPEN_CMD" "$URL"
+open_url "$URL"
 """
 
 
@@ -356,10 +385,17 @@ def install_macos_app(
     python_exe: str | None = None,
     data_dir: Path | None = None,
     build_icon: bool = True,
+    browser_mode: str = "chrome-app",
 ) -> dict[str, Any]:
     """Generate `<dest_dir>/<app_name>.app` locally with zero quarantine flags."""
     if sys.platform != "darwin":
         raise RuntimeError("macOS .app shortcuts are only supported on macOS.")
+
+    mode = str(browser_mode or "chrome-app").strip().lower()
+    if mode not in VALID_BROWSER_MODES:
+        raise ValueError(
+            f"Invalid browser_mode {browser_mode!r}; expected one of {', '.join(VALID_BROWSER_MODES)}."
+        )
 
     clean_name = str(app_name or "").strip()
     if clean_name.lower().endswith(".app"):
@@ -394,6 +430,7 @@ def install_macos_app(
             script_path=script_path,
             python_exe=python_exe,
             default_data_dir=data_dir,
+            browser_mode=mode,
         ),
         encoding="utf-8",
     )
@@ -409,4 +446,5 @@ def install_macos_app(
         "app_path": str(app_dir),
         "launcher_path": str(launcher_path),
         "icon_created": bool(icon_ok),
+        "browser_mode": mode,
     }
