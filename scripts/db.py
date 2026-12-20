@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS messages (
     precedence TEXT,
     reply_to TEXT DEFAULT '',
     auto_submitted TEXT DEFAULT '',
+    has_attachments INTEGER DEFAULT 0,
+    attachment_names TEXT DEFAULT '[]',
+    attachment_exts TEXT DEFAULT '[]',
     PRIMARY KEY (folder, uid)
 );
 
@@ -146,6 +149,12 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT DEFAULT ''")
         if "auto_submitted" not in msg_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN auto_submitted TEXT DEFAULT ''")
+        if "has_attachments" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN has_attachments INTEGER DEFAULT 0")
+        if "attachment_names" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN attachment_names TEXT DEFAULT '[]'")
+        if "attachment_exts" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN attachment_exts TEXT DEFAULT '[]'")
     conn.commit()
     return conn
 
@@ -269,6 +278,17 @@ def upsert_messages(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> Non
             **r,
             "reply_to": str(r.get("reply_to") or ""),
             "auto_submitted": str(r.get("auto_submitted") or ""),
+            "has_attachments": int(r.get("has_attachments") or 0),
+            "attachment_names": (
+                r.get("attachment_names")
+                if isinstance(r.get("attachment_names"), str)
+                else json.dumps(list(r.get("attachment_names") or []))
+            ),
+            "attachment_exts": (
+                r.get("attachment_exts")
+                if isinstance(r.get("attachment_exts"), str)
+                else json.dumps(list(r.get("attachment_exts") or []))
+            ),
         }
         for r in rows
     ]
@@ -279,13 +299,15 @@ def upsert_messages(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> Non
             sender_domain, root_domain, to_raw, subject, date_raw, date_utc,
             internal_date, size_bytes, flags, is_unread, is_flagged,
             list_unsubscribe_raw, unsub_http_urls, unsub_mailto_urls,
-            one_click, list_id, precedence, reply_to, auto_submitted
+            one_click, list_id, precedence, reply_to, auto_submitted,
+            has_attachments, attachment_names, attachment_exts
         ) VALUES (
             :folder, :uid, :message_id, :from_raw, :sender_name, :sender_email,
             :sender_domain, :root_domain, :to_raw, :subject, :date_raw, :date_utc,
             :internal_date, :size_bytes, :flags, :is_unread, :is_flagged,
             :list_unsubscribe_raw, :unsub_http_urls, :unsub_mailto_urls,
-            :one_click, :list_id, :precedence, :reply_to, :auto_submitted
+            :one_click, :list_id, :precedence, :reply_to, :auto_submitted,
+            :has_attachments, :attachment_names, :attachment_exts
         )
         ON CONFLICT(folder, uid) DO UPDATE SET
             message_id = excluded.message_id,
@@ -310,7 +332,10 @@ def upsert_messages(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> Non
             list_id = excluded.list_id,
             precedence = excluded.precedence,
             reply_to = excluded.reply_to,
-            auto_submitted = excluded.auto_submitted
+            auto_submitted = excluded.auto_submitted,
+            has_attachments = excluded.has_attachments,
+            attachment_names = excluded.attachment_names,
+            attachment_exts = excluded.attachment_exts
         """,
         normalized,
     )
@@ -346,6 +371,34 @@ def update_message_flags(
                 is_unread,
                 is_flagged,
             ),
+        )
+        changed += cur.rowcount
+    conn.commit()
+    return changed
+
+
+def update_message_attachments(
+    conn: sqlite3.Connection, folder: str, att_rows: list[dict[str, Any]]
+) -> int:
+    """Update attachment metadata (has_attachments, attachment_names, attachment_exts) for cached messages."""
+    if not att_rows:
+        return 0
+    changed = 0
+    for row in att_rows:
+        uid = int(row["uid"])
+        has_att = 1 if row.get("has_attachments") else 0
+        raw_names = row.get("attachment_names")
+        names_json = raw_names if isinstance(raw_names, str) else json.dumps(list(raw_names or []))
+        raw_exts = row.get("attachment_exts")
+        exts_json = raw_exts if isinstance(raw_exts, str) else json.dumps(list(raw_exts or []))
+        cur = conn.execute(
+            """
+            UPDATE messages
+            SET has_attachments = ?, attachment_names = ?, attachment_exts = ?
+            WHERE folder = ? AND uid = ?
+              AND (has_attachments != ? OR attachment_names != ? OR attachment_exts != ?)
+            """,
+            (has_att, names_json, exts_json, folder, uid, has_att, names_json, exts_json),
         )
         changed += cur.rowcount
     conn.commit()

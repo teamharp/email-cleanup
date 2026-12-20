@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import getpass
 import imaplib
+import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -19,6 +21,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from app_shortcut import install_macos_app
+from ai_assist import (
+    apply_rule_proposal,
+    build_rule_assistant_context,
+    parse_rule_proposal,
+    preview_rule_proposal,
+    render_rule_assistant_prompt,
+    validate_selected_proposal_rules,
+)
 from calendar_invite import (
     LAUNCHD_LABEL,
     build_ics_content,
@@ -29,6 +39,8 @@ from calendar_invite import (
     send_ics_invite,
 )
 from db import (
+    _SYSTEM_FOLDERS_LOWER,
+    _SYSTEM_SPECIAL_USE,
     clear_folder_messages,
     delete_folder_record,
     delete_uids,
@@ -47,6 +59,7 @@ from db import (
     make_run_id,
     prune_missing_uids,
     reset_account_cache,
+    update_message_attachments,
     update_message_flags,
     upsert_folder,
     upsert_messages,
@@ -54,6 +67,7 @@ from db import (
     utc_now_iso,
 )
 from imap_client import (
+    DEFAULT_EXPORT_ATTACHMENT_EXTS,
     ICloudIMAPClient,
     PROVIDER_PRESETS,
     SENT_FALLBACK_NAMES,
@@ -62,6 +76,8 @@ from imap_client import (
     create_imap_client,
     describe_app_password_shape,
     detect_special_folder,
+    extract_attachments_from_raw_email,
+    extract_download_links_from_raw_email,
     infer_provider_from_email,
     load_config,
     load_credentials,
@@ -385,6 +401,22 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     batch_size=args.batch_size,
                     pause_s=args.pause,
                 )
+                if getattr(args, "backfill_attachments", False):
+                    cached_uids = sorted(get_cached_uids(conn, folder))
+                    if cached_uids:
+                        client.select_folder(folder, readonly=True)
+                        att_rows = client.fetch_bodystructure_batched(
+                            folder,
+                            cached_uids,
+                            batch_size=args.batch_size,
+                            pause_s=args.pause,
+                        )
+                        updated_att = update_message_attachments(conn, folder, att_rows)
+                        with_att = sum(1 for r in att_rows if r.get("has_attachments"))
+                        print(
+                            f"[{folder}] backfilled attachment metadata for {len(att_rows):,} message(s) "
+                            f"({updated_att:,} updated, {with_att:,} with attachments)."
+                        )
 
             if conn_settings.get("sync_sent_contacts", True) and not getattr(args, "skip_sent_contacts", False):
                 sent_folder = conn_settings.get("sent_folder") or detect_special_folder(
@@ -1479,6 +1511,40 @@ def select_legacy_migration_folders(
     return sorted(matched, key=lambda n: (-max(n.count("/"), n.count(".")), n.lower()))
 
 
+def select_sweep_folders(
+    folders: list[dict[str, Any]],
+    folder_prefix: str = "Saved",
+    include_folders: list[str] | None = None,
+    exclude_folders: list[str] | None = None,
+) -> list[str]:
+    """Return non-system, non-INBOX, non-<folder_prefix> folders to sweep (deepest subfolders first)."""
+    pref_norm = str(folder_prefix or "").strip().strip("/.").replace(".", "/").lower()
+    inc_set = {str(x).strip().lower() for x in (include_folders or []) if str(x).strip()}
+    exc_set = {str(x).strip().lower() for x in (exclude_folders or []) if str(x).strip()}
+    matched: list[str] = []
+    for f in folders:
+        if f.get("noselect"):
+            continue
+        name = str(f.get("name") or "").strip()
+        if not name:
+            continue
+        low = name.lower()
+        low_slash = low.replace(".", "/") if ("." in low and "/" not in low) else low
+        if low in _SYSTEM_FOLDERS_LOWER or low_slash.startswith(("[gmail]/", "[google mail]/")):
+            continue
+        roles = {tok.lower() for tok in str(f.get("special_use") or "").split()}
+        if roles & _SYSTEM_SPECIAL_USE:
+            continue
+        if pref_norm and (low_slash == pref_norm or low_slash.startswith(pref_norm + "/")):
+            continue
+        if inc_set and low not in inc_set:
+            continue
+        if low in exc_set:
+            continue
+        matched.append(name)
+    return sorted(matched, key=lambda n: (-max(n.count("/"), n.count(".")), n.lower()))
+
+
 def plan_legacy_folder_migration(
     messages: list[dict[str, Any]],
     rules_obj: dict[str, Any],
@@ -1487,8 +1553,34 @@ def plan_legacy_folder_migration(
     sent_contacts: dict[str, Any] | None = None,
     legacy_prefix: str = "Online Saved",
     custom_map: dict[str, str] | None = None,
+    default_fallback_to_saved: bool = False,
 ) -> dict[str, Any]:
     """Evaluate rules (ignore_read_only=True) plus legacy subfolder fallback for remaining messages."""
+    src_lower = str(source_folder or "").strip().lower()
+    raw_override: str | None = None
+    if isinstance(custom_map, dict):
+        for k, v in custom_map.items():
+            if str(k).strip().lower() == src_lower and str(v).strip():
+                raw_override = str(v).strip()
+                break
+    if raw_override and raw_override.lower() in {"keep", "__keep__", "skip"}:
+        return {
+            "source_folder": source_folder,
+            "total_messages_evaluated": len(messages),
+            "folder_moves": {},
+            "trash_matches": [],
+            "total_folder_moves": 0,
+            "total_trash_moves": 0,
+            "protected_vip": [],
+            "protected_flagged": [],
+            "protected_recent_unread": [],
+            "rule_summaries": [],
+            "fallback_dest": None,
+            "fallback_count": 0,
+            "unmatched_remaining": len(messages),
+            "skipped_folder": True,
+        }
+
     plan = evaluate_rules(
         messages,
         rules_obj,
@@ -1502,6 +1594,13 @@ def plan_legacy_folder_migration(
         legacy_prefix=legacy_prefix,
         custom_map=custom_map,
     )
+    if fallback_dest and fallback_dest.strip().lower() in {"rules_only", "__rules_only__"}:
+        fallback_dest = None
+    elif fallback_dest is None and default_fallback_to_saved:
+        pref = str(folder_prefix or "Saved").strip().strip("/.")
+        src_clean = str(source_folder or "").strip().strip("/")
+        if pref and src_clean and not src_clean.lower().startswith(pref.lower() + "/"):
+            fallback_dest = f"{pref}/{src_clean}"
     matched_uids: set[int] = set()
     for items in plan["folder_moves"].values():
         for it in items:
@@ -1626,10 +1725,15 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             grand_unmatched += plan["unmatched_remaining"]
             for dest, items in plan["folder_moves"].items():
                 agg_by_dest[dest] = agg_by_dest.get(dest, 0) + len(items)
-            print(
-                f"  {src:<36} total={len(msgs):>5,} | move={plan['total_folder_moves']:>5,} | "
-                f"trash={plan['total_trash_moves']:>4,} | remaining={plan['unmatched_remaining']:>4,}"
-            )
+            if plan.get("skipped_folder"):
+                print(
+                    f"  {src:<36} total={len(msgs):>5,} | [SKIPPED: keep]"
+                )
+            else:
+                print(
+                    f"  {src:<36} total={len(msgs):>5,} | move={plan['total_folder_moves']:>5,} | "
+                    f"trash={plan['total_trash_moves']:>4,} | remaining={plan['unmatched_remaining']:>4,}"
+                )
 
         print("\nDestination Summary:")
         for dest, cnt in sorted(agg_by_dest.items(), key=lambda kv: (-kv[1], kv[0])):
@@ -1765,6 +1869,570 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _index_existing_sha256(dest_dir: Path) -> dict[str, Path]:
+    """Build {sha256: path} map of existing files inside dest_dir for duplicate skipping."""
+    import hashlib
+
+    existing: dict[str, Path] = {}
+    if not dest_dir.exists():
+        return existing
+    for child in dest_dir.iterdir():
+        if not child.is_file():
+            continue
+        try:
+            h = hashlib.sha256()
+            with child.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            existing[h.hexdigest()] = child
+        except OSError:
+            continue
+    return existing
+
+
+def select_cached_attachment_uids(
+    conn: sqlite3.Connection,
+    folder: str,
+    allowed_extensions: set[str],
+) -> tuple[list[int], int, int]:
+    """Return (matching_uids_sorted, total_cached, total_with_attachments) from local SQLite cache."""
+    norm_allowed = {
+        (e.strip().lower() if e.strip().startswith(".") else "." + e.strip().lower())
+        for e in (allowed_extensions or set())
+        if str(e).strip()
+    }
+    total_cached = int(
+        conn.execute("SELECT COUNT(*) FROM messages WHERE folder = ?", (folder,)).fetchone()[0]
+    )
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if "has_attachments" not in cols:
+        return [], total_cached, 0
+    rows = conn.execute(
+        """
+        SELECT uid, attachment_exts, attachment_names
+        FROM messages
+        WHERE folder = ? AND COALESCE(has_attachments, 0) = 1
+        ORDER BY uid ASC
+        """,
+        (folder,),
+    ).fetchall()
+    total_with_att = len(rows)
+    matching: list[int] = []
+    for r in rows:
+        if not norm_allowed:
+            matching.append(int(r["uid"]))
+            continue
+        exts: set[str] = set()
+        for raw_col in (r["attachment_exts"],):
+            if not raw_col:
+                continue
+            try:
+                parsed = json.loads(raw_col) if isinstance(raw_col, str) else list(raw_col)
+                for e in parsed:
+                    es = str(e or "").strip().lower()
+                    if es:
+                        exts.add(es if es.startswith(".") else "." + es)
+            except Exception:
+                pass
+        if not exts and r["attachment_names"]:
+            try:
+                parsed_names = (
+                    json.loads(r["attachment_names"])
+                    if isinstance(r["attachment_names"], str)
+                    else list(r["attachment_names"])
+                )
+                for nm in parsed_names:
+                    ext = Path(str(nm or "").strip()).suffix.lower()
+                    if ext:
+                        exts.add(ext)
+            except Exception:
+                pass
+        if exts & norm_allowed:
+            matching.append(int(r["uid"]))
+    return matching, total_cached, total_with_att
+
+
+def plan_and_export_attachments(
+    raw_messages: dict[int, bytes],
+    dest_dir: Path,
+    allowed_extensions: set[str],
+    execute: bool = False,
+    existing_hashes: dict[str, Path] | None = None,
+) -> dict[str, Any]:
+    """Extract matching attachments from raw emails, dedupe by SHA-256, and optionally write to dest_dir."""
+    if existing_hashes is not None:
+        planned_hashes = existing_hashes
+    else:
+        planned_hashes = dict(_index_existing_sha256(dest_dir))
+    saved: list[dict[str, Any]] = []
+    skipped_duplicates: list[dict[str, Any]] = []
+    link_only_uids: list[dict[str, Any]] = []
+
+    if execute:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+    for uid in sorted(raw_messages.keys()):
+        raw = raw_messages[uid]
+        atts = extract_attachments_from_raw_email(raw, allowed_extensions=allowed_extensions)
+        if not atts:
+            links = extract_download_links_from_raw_email(raw)
+            if links:
+                link_only_uids.append({"uid": uid, "links": links})
+            continue
+        for att in atts:
+            sha = att["sha256"]
+            fname = att["filename"]
+            if sha in planned_hashes:
+                skipped_duplicates.append(
+                    {
+                        "uid": uid,
+                        "filename": fname,
+                        "existing_path": str(planned_hashes[sha]),
+                        "sha256": sha,
+                    }
+                )
+                continue
+            target = dest_dir / fname
+            if target.exists() or target in planned_hashes.values():
+                stem = Path(fname).stem
+                ext = Path(fname).suffix
+                target = dest_dir / f"{stem}_{sha[:8]}{ext}"
+            planned_hashes[sha] = target
+            if execute:
+                target.write_bytes(att["data"])
+            saved.append(
+                {
+                    "uid": uid,
+                    "filename": target.name,
+                    "path": str(target),
+                    "size_bytes": att["size_bytes"],
+                    "sha256": sha,
+                }
+            )
+
+    return {
+        "dest_dir": str(dest_dir),
+        "execute": execute,
+        "messages_scanned": len(raw_messages),
+        "saved": saved,
+        "skipped_duplicates": skipped_duplicates,
+        "link_only_messages": link_only_uids,
+    }
+
+
+def cmd_export_attachments(args: argparse.Namespace) -> int:
+    ensure_data_dir(Path(args.data_dir))
+    cfg = load_config(Path(args.config))
+    email_addr, app_pw = load_credentials(Path(args.config))
+    dest_dir = Path(args.dest).expanduser()
+    allowed_exts = {
+        (e.strip().lower() if e.strip().startswith(".") else "." + e.strip().lower())
+        for e in str(args.ext or "").split(",")
+        if e.strip()
+    }
+    if not allowed_exts:
+        allowed_exts = set(DEFAULT_EXPORT_ATTACHMENT_EXTS)
+
+    prefiltered_uids: list[int] | None = None
+    scan_all = bool(getattr(args, "scan_all", False))
+    if args.uid:
+        prefiltered_uids = sorted(set(int(u) for u in args.uid))
+    elif not scan_all:
+        db_path = Path(args.db)
+        if db_path.exists():
+            conn = init_db(db_path)
+            try:
+                matching_uids, total_cached, total_with_att = select_cached_attachment_uids(
+                    conn, args.folder, allowed_exts
+                )
+            finally:
+                conn.close()
+            if total_with_att > 0:
+                prefiltered_uids = matching_uids
+                print(
+                    f"[{args.folder}] pre-filtered {len(prefiltered_uids):,} UID(s) from cache "
+                    f"({total_with_att:,} with attachments / {total_cached:,} cached). "
+                    f"Use --scan-all to also scan non-attachment messages for download links."
+                )
+            elif total_cached > 0 and not args.limit:
+                print(
+                    f"[{args.folder}] cache has {total_cached:,} message(s) but no attachment metadata yet. "
+                    f"Run `sync --folder \"{args.folder}\" --backfill-attachments` first, "
+                    f"or pass --limit N / --scan-all to fetch raw messages directly."
+                )
+                return 0
+
+    planned_hashes: dict[str, Path] = dict(_index_existing_sha256(dest_dir))
+    saved_all: list[dict[str, Any]] = []
+    skipped_all: list[dict[str, Any]] = []
+    link_only_all: list[dict[str, Any]] = []
+    scanned_total = 0
+
+    with create_imap_client(email_addr, app_pw, cfg) as client:
+        client.select_folder(args.folder, readonly=True)
+        if prefiltered_uids is not None:
+            uids = prefiltered_uids
+        else:
+            uids = client.fetch_all_uids()
+            if not args.uid and not scan_all and not args.limit and len(uids) > 200:
+                print(
+                    f"[{args.folder}] contains {len(uids):,} messages and no cached attachment metadata was found. "
+                    f"Run `sync --folder \"{args.folder}\" --backfill-attachments` first, "
+                    f"or pass --limit N / --scan-all to fetch raw messages directly."
+                )
+                return 0
+        if args.limit and args.limit > 0:
+            uids = uids[-args.limit :]
+        print(
+            f"[{args.folder}] scanning {len(uids):,} message(s) read-only via BODY.PEEK[] "
+            f"for extensions {sorted(allowed_exts)}..."
+        )
+        batch_size = 25
+        for start in range(0, len(uids), batch_size):
+            batch = uids[start : start + batch_size]
+            raw_map = client.fetch_raw_messages(args.folder, batch, batch_size=batch_size)
+            batch_res = plan_and_export_attachments(
+                raw_messages=raw_map,
+                dest_dir=dest_dir,
+                allowed_extensions=allowed_exts,
+                execute=bool(args.execute),
+                existing_hashes=planned_hashes,
+            )
+            scanned_total += batch_res["messages_scanned"]
+            saved_all.extend(batch_res["saved"])
+            skipped_all.extend(batch_res["skipped_duplicates"])
+            link_only_all.extend(batch_res["link_only_messages"])
+
+    mode = "EXPORTED" if args.execute else "DRY-RUN (would save)"
+    print(f"\n=== Attachment Export Summary ({mode}) ===")
+    print(f"Destination:           {dest_dir}")
+    print(f"Messages scanned:      {scanned_total:,}")
+    print(f"Attachments to save:   {len(saved_all):,}")
+    print(f"Duplicates skipped:    {len(skipped_all):,}")
+    print(f"Link-only deliveries:  {len(link_only_all):,} (no direct file attached — download via email link)")
+    for item in saved_all[:25]:
+        print(f"  - UID {item['uid']}: {item['filename']} ({format_bytes(item['size_bytes'])})")
+    if not args.execute and saved_all:
+        print("\nRe-run with --execute to write these files to disk (never modifies emails).")
+    return 0
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    """Sweep all non-system, non-INBOX, non-<folder_prefix> folders into Saved/* using rules + legacy_folder_map."""
+    if args.offline_only and args.execute:
+        print(
+            "Error: --offline-only cannot be combined with --execute. Run `sweep --execute` online so headers and UIDVALIDITY are verified first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    ensure_data_dir(Path(args.data_dir))
+    cfg = load_config(Path(args.config))
+    conn_settings = resolve_connection_settings(cfg)
+    folder_prefix = conn_settings.get("folder_prefix") or "Saved"
+    custom_legacy_map = cfg.get("legacy_folder_map") if isinstance(cfg.get("legacy_folder_map"), dict) else None
+    rules_obj = load_rules(Path(args.rules))
+    conn = init_db(Path(args.db))
+
+    try:
+        trash_label = conn_settings.get("trash_folder") or "Detected \\Trash folder"
+        if not args.offline_only:
+            email_addr, app_pw = load_credentials(Path(args.config))
+            with create_imap_client(email_addr, app_pw, cfg) as client:
+                folders = client.list_folders(include_status=False)
+                roles = {f["name"]: f.get("special_use", "") for f in folders}
+                detected_trash = conn_settings.get("trash_folder") or detect_special_folder(
+                    folders, "\\Trash", TRASH_FALLBACK_NAMES
+                )
+                if detected_trash:
+                    trash_label = detected_trash
+                for f in folders:
+                    if not f.get("noselect"):
+                        upsert_folder(conn, name=f["name"], uidvalidity=None, special_use=f.get("special_use", ""))
+                targets = select_sweep_folders(
+                    folders,
+                    folder_prefix=folder_prefix,
+                    include_folders=args.include_folder,
+                    exclude_folders=args.exclude_folder,
+                )
+                if not targets:
+                    print("No non-system folders found to sweep.")
+                    return 0
+                print(f"Syncing headers across {len(targets)} folder(s) read-only...")
+                for src in targets:
+                    _sync_single_folder(
+                        client,
+                        conn,
+                        src,
+                        special_use=roles.get(src, ""),
+                        batch_size=args.batch_size,
+                        pause_s=args.pause,
+                    )
+        else:
+            known_rows = conn.execute(
+                "SELECT name, COALESCE(special_use, '') AS special_use FROM folders ORDER BY name"
+            ).fetchall()
+            folder_dicts = [{"name": r["name"], "special_use": r["special_use"]} for r in known_rows]
+            targets = select_sweep_folders(
+                folder_dicts,
+                folder_prefix=folder_prefix,
+                include_folders=args.include_folder,
+                exclude_folders=args.exclude_folder,
+            )
+
+        sent_contacts = get_sent_contacts_map(conn)
+        plans_by_folder: list[tuple[str, dict[str, Any]]] = []
+        agg_by_dest: dict[str, int] = {}
+        grand_moves = 0
+        grand_trash = 0
+        grand_unmatched = 0
+
+        print("\n=== Multi-Folder Sweep Plan ===")
+        for src in targets:
+            msgs = get_messages_for_folder(conn, src)
+            plan = plan_legacy_folder_migration(
+                msgs,
+                rules_obj,
+                src,
+                folder_prefix=folder_prefix,
+                sent_contacts=sent_contacts,
+                custom_map=custom_legacy_map,
+                default_fallback_to_saved=bool(args.fallback_to_saved),
+            )
+            plans_by_folder.append((src, plan))
+            grand_moves += plan["total_folder_moves"]
+            grand_trash += plan["total_trash_moves"]
+            grand_unmatched += plan["unmatched_remaining"]
+            for dest, items in plan["folder_moves"].items():
+                agg_by_dest[dest] = agg_by_dest.get(dest, 0) + len(items)
+            if plan.get("skipped_folder"):
+                print(
+                    f"  {src:<36} total={len(msgs):>5,} | [SKIPPED: keep]"
+                )
+            else:
+                print(
+                    f"  {src:<36} total={len(msgs):>5,} | move={plan['total_folder_moves']:>5,} | "
+                    f"trash={plan['total_trash_moves']:>4,} | remaining={plan['unmatched_remaining']:>4,}"
+                )
+
+        print("\nDestination Summary:")
+        for dest, cnt in sorted(agg_by_dest.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  -> {dest:<36} {cnt:>6,} messages")
+        if grand_trash:
+            print(f"  -> {trash_label + ' (Trash)':<36} {grand_trash:>6,} messages")
+        print(
+            f"\nTotals across {len(targets)} folder(s): "
+            f"{grand_moves:,} to file under {folder_prefix}/, {grand_trash:,} to Trash, "
+            f"{grand_unmatched:,} left untouched."
+        )
+
+        if not args.execute:
+            print("\nDRY RUN only — no IMAP changes were made. Re-run with --execute to perform sweep.")
+            return 0
+
+        if grand_moves + grand_trash == 0 and not args.delete_empty_folders:
+            print("\nNothing to move.")
+            return 0
+
+        email_addr, app_pw = load_credentials(Path(args.config))
+        run_id = make_run_id()
+        total_moved_ok = 0
+        deleted_folders: list[str] = []
+        skipped_or_uv_failed: set[str] = {
+            src for src, plan in plans_by_folder if plan.get("skipped_folder")
+        }
+
+        with create_imap_client(email_addr, app_pw, cfg) as client:
+            folders = client.list_folders(include_status=False)
+            trash_folder = conn_settings.get("trash_folder") or detect_special_folder(
+                folders, "\\Trash", TRASH_FALLBACK_NAMES
+            )
+            if not trash_folder:
+                raise RuntimeError("Could not detect IMAP Trash folder.")
+
+            for src, plan in plans_by_folder:
+                if plan.get("skipped_folder"):
+                    continue
+                ops: list[tuple[str, str, list[dict[str, Any]]]] = []
+                for dest, items in plan["folder_moves"].items():
+                    ops.append(("move", dest, items))
+                if plan["trash_matches"]:
+                    ops.append(("trash", trash_folder, plan["trash_matches"]))
+                if not ops:
+                    continue
+                cached_uv = get_folder_uidvalidity(conn, src)
+                _, live_uv = client.select_folder(src, readonly=True)
+                if (cached_uv is None and live_uv > 0) or (
+                    cached_uv is not None and cached_uv != live_uv
+                ):
+                    print(
+                        f"  WARNING: Skipping {src!r} because UIDVALIDITY changed or was not verified ({cached_uv} -> {live_uv}).",
+                        file=sys.stderr,
+                    )
+                    skipped_or_uv_failed.add(src)
+                    continue
+
+                for action_kind, dest_folder, items in ops:
+                    resolved_dest = client.normalize_folder_name(dest_folder, folders)
+                    by_uid = {int(it["msg"]["uid"]): it for it in items}
+                    uids = list(by_uid.keys())
+                    print(f"\n[{src}] {action_kind}: {len(uids):,} messages -> {resolved_dest}", flush=True)
+
+                    def _on_sweep_batch(
+                        batch_uids: list[int],
+                        ok: bool,
+                        detail: str,
+                        done: int,
+                        total: int,
+                    ) -> None:
+                        nonlocal total_moved_ok
+                        now_str = utc_now_iso()
+                        log_rows = [
+                            {
+                                "timestamp_utc": now_str,
+                                "action": action_kind,
+                                "source_folder": src,
+                                "dest_folder": resolved_dest,
+                                "uid": uid,
+                                "message_id": by_uid[uid]["msg"].get("message_id", ""),
+                                "sender_email": by_uid[uid]["msg"].get("sender_email", ""),
+                                "subject": by_uid[uid]["msg"].get("subject", ""),
+                                "rule_name": by_uid[uid]["rule_name"],
+                                "status": "ok" if ok else "failed",
+                                "detail": detail,
+                                "run_id": run_id,
+                            }
+                            for uid in batch_uids
+                        ]
+                        log_actions(conn, log_rows)
+                        if ok:
+                            delete_uids(conn, src, batch_uids)
+                            total_moved_ok += len(batch_uids)
+                            print(f"  moved {done:,}/{total:,} -> {resolved_dest}", flush=True)
+                        else:
+                            print(f"  WARNING: batch {done:,}/{total:,} failed ({detail})", file=sys.stderr, flush=True)
+
+                    client.move_uids_batched(
+                        src,
+                        dest_folder,
+                        uids,
+                        batch_size=50,
+                        pause_s=0.3,
+                        on_batch=_on_sweep_batch,
+                    )
+
+            if args.delete_empty_folders:
+                print("\nChecking swept folders for safe empty-folder removal...")
+                for src in sorted(targets, key=lambda n: (-max(n.count("/"), n.count(".")), n.lower())):
+                    if src in skipped_or_uv_failed:
+                        print(f"  [KEPT] {src} (skipped or UIDVALIDITY mismatch)")
+                        continue
+                    ok_del, detail_del = client.delete_empty_folder(src)
+                    if ok_del:
+                        delete_folder_record(conn, src)
+                        deleted_folders.append(src)
+                        print(f"  [DELETED EMPTY] {src}")
+                    else:
+                        print(f"  [KEPT] {src} ({detail_del})")
+
+        print(
+            f"\nSweep complete! {total_moved_ok:,} messages moved/trashed "
+            f"(Run ID: {run_id}; undoable via `rollback --run-id {run_id}`)."
+        )
+        if deleted_folders:
+            print(f"Removed {len(deleted_folders)} empty folder(s).")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_assist(args: argparse.Namespace) -> int:
+    """Export a privacy-safe AI custom-rule prompt/context or preview/import an AI JSON proposal."""
+    import json
+
+    ensure_data_dir(Path(args.data_dir))
+    cfg_path = Path(args.config)
+    rules_path = Path(args.rules)
+    cfg = load_config(cfg_path)
+    rules_obj = load_rules(rules_path) if rules_path.exists() else {}
+    conn = init_db(Path(args.db))
+    try:
+        if args.import_proposal:
+            prop_path = Path(args.import_proposal).expanduser()
+            proposal = parse_rule_proposal(prop_path.read_text(encoding="utf-8"))
+            msgs = get_messages_for_folder(conn, args.folder)
+            sent_contacts = get_sent_contacts_map(conn)
+            preview = preview_rule_proposal(
+                proposal,
+                msgs,
+                existing_rules=rules_obj,
+                source_folder=args.folder,
+                sent_contacts=sent_contacts,
+            )
+            print(f"\n=== AI Rule Proposal Preview ({args.folder}, {len(msgs):,} cached messages) ===")
+            if proposal.get("explanation"):
+                print(f"Summary: {proposal['explanation']}\n")
+            for p in preview["folder_rule_previews"]:
+                print(
+                    f"  [MOVE -> {p['target_folder']}] {p['name']}: "
+                    f"{p['read_matches']} read-mode / {p['all_matches']} all-mode match(es)"
+                )
+                for w in p["warnings"]:
+                    print(f"    WARNING: {w}")
+            for p in preview["trash_rule_previews"]:
+                print(
+                    f"  [TRASH] {p['name']}: "
+                    f"{p['read_matches']} read-mode / {p['all_matches']} all-mode match(es)"
+                )
+                for w in p["warnings"]:
+                    print(f"    WARNING: {w}")
+            if proposal.get("vip_subject_keywords"):
+                print(f"  VIP subject keywords: {proposal['vip_subject_keywords']}")
+            if proposal.get("legacy_folder_map"):
+                print(f"  Legacy folder map: {proposal['legacy_folder_map']}")
+
+            if not args.execute:
+                print("\nDRY RUN only — no rules saved. Re-run with --execute to merge into rules.json/config.json.")
+                return 0
+
+            valid_f, valid_t, rejected = validate_selected_proposal_rules(proposal)
+            for reason in rejected:
+                print(f"  WARNING: Skipping invalid rule — {reason}", file=sys.stderr)
+            has_non_rule_updates = bool(proposal.get("vip_subject_keywords") or proposal.get("legacy_folder_map"))
+            if rejected and not valid_f and not valid_t and not has_non_rule_updates:
+                print("Error: All proposed rules were invalid; nothing saved.", file=sys.stderr)
+                return 1
+
+            next_rules, next_cfg = apply_rule_proposal(rules_obj, cfg, proposal)
+            rules_path.parent.mkdir(parents=True, exist_ok=True)
+            rules_path.write_text(json.dumps(next_rules, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.chmod(rules_path, 0o600)
+            cfg_path.write_text(json.dumps(next_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.chmod(cfg_path, 0o600)
+            print(
+                f"\nMerged {len(valid_f)} folder rule(s) and {len(valid_t)} trash rule(s) "
+                f"into {rules_path} and {cfg_path} (permissions 0600)."
+                + (f" Skipped {len(rejected)} invalid rule(s)." if rejected else "")
+            )
+            return 0
+
+        ctx = build_rule_assistant_context(conn, cfg, rules_obj, folder=args.folder)
+        output = (
+            json.dumps(ctx, indent=2, ensure_ascii=False)
+            if args.format == "json"
+            else render_rule_assistant_prompt(ctx, user_goal=args.goal)
+        )
+        if args.out:
+            out_path = Path(args.out).expanduser()
+            out_path.write_text(output + "\n", encoding="utf-8")
+            print(f"Wrote AI rule assistant {args.format} to {out_path}")
+        else:
+            print(output)
+    finally:
+        conn.close()
+    return 0
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     from web_ui import run_ui_server
 
@@ -1839,6 +2507,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--skip-sent-contacts", action="store_true", help="Skip Sent-folder contact scan")
     p_sync.add_argument("--batch-size", type=int, default=200, help="UID fetch batch size (default: 200)")
     p_sync.add_argument("--pause", type=float, default=0.2, help="Pause between batches in seconds (default: 0.2)")
+    p_sync.add_argument("--backfill-attachments", action="store_true", help="Fetch read-only BODYSTRUCTURE metadata for existing cached UIDs in the target folder(s)")
     p_sync.set_defaults(func=cmd_sync)
 
     p_report = sub.add_parser("report", help="Generate offline JSON, Markdown, and interactive HTML triage reports")
@@ -1939,6 +2608,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--batch-size", type=int, default=200, help="Header sync batch size (default: 200)")
     p_mig.add_argument("--pause", type=float, default=0.2, help="Pause between sync batches in seconds")
     p_mig.set_defaults(func=cmd_migrate)
+
+    p_exp = sub.add_parser("export-attachments", help="Dry-run or save matching email attachments from a folder read-only via BODY.PEEK[]")
+    p_exp.add_argument("--folder", default="INBOX", help="Source IMAP folder (default: INBOX)")
+    p_exp.add_argument("--dest", default=str(Path.home() / "Downloads" / "email-attachments"), help="Local destination folder (default: ~/Downloads/email-attachments)")
+    p_exp.add_argument("--ext", default=",".join(DEFAULT_EXPORT_ATTACHMENT_EXTS), help="Comma-separated extensions to export (default: .pdf,.zip)")
+    p_exp.add_argument("--uid", type=int, action="append", help="Specific message UID to export (repeatable)")
+    p_exp.add_argument("--limit", type=int, default=0, help="Only scan newest N messages (default: 0 = all)")
+    p_exp.add_argument("--scan-all", action="store_true", help="Scan every message in the folder via BODY.PEEK[] (including non-attachment / link-only emails) instead of pre-filtering via cached attachment metadata")
+    p_exp.add_argument("--execute", action="store_true", help="Actually write extracted files to disk (default is dry-run)")
+    p_exp.set_defaults(func=cmd_export_attachments)
+
+    p_swp = sub.add_parser("sweep", help="Dry-run or sweep all non-system, non-INBOX folders into Saved/* using rules + legacy_folder_map")
+    p_swp.add_argument("--rules", default=None, help="Path to rules.json (default: <data-dir>/rules.json)")
+    p_swp.add_argument("--include-folder", action="append", default=None, help="Only sweep named folder(s) (repeatable)")
+    p_swp.add_argument("--exclude-folder", action="append", default=None, help="Skip named folder(s) (repeatable)")
+    p_swp.add_argument("--fallback-to-saved", action="store_true", help="Move unmatched messages into <folder_prefix>/<SourceFolder> unless mapped to 'keep'")
+    p_swp.add_argument("--offline-only", action="store_true", help="Preview against cached SQLite headers without connecting to IMAP")
+    p_swp.add_argument("--execute", action="store_true", help="Actually move messages on IMAP (default is dry-run)")
+    p_swp.add_argument("--delete-empty-folders", action="store_true", help="With --execute, delete swept folders once verified empty (0 messages)")
+    p_swp.add_argument("--batch-size", type=int, default=200, help="Header sync batch size (default: 200)")
+    p_swp.add_argument("--pause", type=float, default=0.2, help="Pause between sync batches in seconds")
+    p_swp.set_defaults(func=cmd_sweep)
+
+    p_ast = sub.add_parser("assist", help="Export a privacy-safe AI custom-rule prompt/context or preview/import a JSON rule proposal")
+    p_ast.add_argument("--folder", default="INBOX", help="Cached folder to summarize/preview against (default: INBOX)")
+    p_ast.add_argument("--goal", default="", help="Optional goal text included in the prompt")
+    p_ast.add_argument("--format", choices=["prompt", "json"], default="prompt", help="Output format (default: prompt)")
+    p_ast.add_argument("--out", default=None, help="Optional output file path instead of stdout")
+    p_ast.add_argument("--import-proposal", default=None, help="Path to a JSON rule proposal to preview (and merge with --execute)")
+    p_ast.add_argument("--rules", default=None, help="Path to rules.json (default: <data-dir>/rules.json)")
+    p_ast.add_argument("--execute", action="store_true", help="With --import-proposal, merge approved proposal into rules.json/config.json")
+    p_ast.set_defaults(func=cmd_assist)
 
     return parser
 

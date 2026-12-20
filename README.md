@@ -15,6 +15,12 @@ Built around strict read-first safety: header scanning never marks unread emails
   - **Transparent Sender Triage:** Every new/unsorted sender shows an explicit confidence & action badge (`★ High Confidence: File -> Saved/Finance & Bills`, `Suggested (Review)`, or `Needs Your Choice`), exact `Why:` signal, checkboxes with a live `Checked to apply` summary, a full **`Saved/*` folder dropdown**, and **`Fine-Tune Rule…`** (with live mailbox rule testing).
 - **166+ Built-In Financial Institutions & Universal `Saved/` Taxonomy:**
   - Out-of-the-box topic routing (`Saved/Finance & Bills`, `Saved/Orders & Receipts`, `Saved/Medical`, `Saved/Insurance`, `Saved/Home & Property`, `Saved/Vehicles & Repairs`, `Saved/Gov, Taxes & Legal`, `Saved/Travel & Events`, `Saved/Accounts & Subscriptions`, plus optional `School & Education`, `Pets`, `Business`, and per-person `Saved/People/<Name>`).
+- **Header-Only Attachment Metadata (`BODYSTRUCTURE`) & Local Export:**
+  - Reads attachment filenames/extensions during `sync` (never marks mail read) so rules can filter on `has_attachments` / `attachment_extensions` (e.g., `.pdf`, `.zip`), plus an `export-attachments` CLI command to save matching files locally with SHA-256 deduplication.
+- **AI Custom-Rule Assistant (`assist` & Web UI):**
+  - Generates privacy-safe context snapshots from cached headers and attachment metadata (no bodies or credentials) for Gemini or Antigravity (`agy`), previews every proposed `Custom:` rule against your cache before saving, and optionally calls Gemini directly using a key stored in macOS Keychain.
+- **Post-INBOX Multi-Folder Sweep (`sweep` & Web UI):**
+  - Sweeps non-system, non-`INBOX`, non-`Saved/*` folders into your `Saved/` hierarchy using your rules plus per-folder `legacy_folder_map` fallbacks (`keep` leaves folders untouched), grouped under one `run_id` for 1-click Undo.
 - **Multi-Account Switcher:** Manage multiple IMAP accounts (`iCloud`, `Gmail`, `Yahoo`, `Fastmail`, etc.) with isolated caches and rules from the top-right account selector.
 - **Native macOS `.app` Shortcut (`install-app`):** Generates a double-clickable `Mail Cleanup.app` on Desktop or `~/Applications` with a custom Retina icon and zero Gatekeeper warnings.
 - **Safe RFC 8058 One-Click Unsubscribes:** Automated HTTPS `List-Unsubscribe=One-Click` POSTs only for approved senders (SSRF-hardened).
@@ -78,6 +84,20 @@ python3 email_cleanup.py sync-invites --folder INBOX --execute
 # 8. Daily macOS launchd background schedule
 python3 email_cleanup.py schedule --install --hour 8 --minute 0
 python3 email_cleanup.py schedule --status
+
+# 9. Backfill BODYSTRUCTURE attachment metadata or export matching attachments locally (read-only)
+python3 email_cleanup.py sync --folder INBOX --backfill-attachments
+python3 email_cleanup.py export-attachments --folder INBOX --dest ~/Downloads/email-attachments --ext .pdf,.zip
+python3 email_cleanup.py export-attachments --folder INBOX --dest ~/Downloads/email-attachments --ext .pdf,.zip --execute
+
+# 10. Export a privacy-safe AI custom-rule prompt or preview/import a JSON proposal
+python3 email_cleanup.py assist --folder INBOX --goal "Save digital downloads to Saved/Downloads"
+python3 email_cleanup.py assist --import-proposal proposal.json
+python3 email_cleanup.py assist --import-proposal proposal.json --execute
+
+# 11. Preview or execute a multi-folder sweep into Saved/*
+python3 email_cleanup.py sweep --offline-only --fallback-to-saved
+python3 email_cleanup.py sweep --fallback-to-saved --execute
 ```
 
 See [docs/rules-schema.md](./docs/rules-schema.md) for the full `rules.json` matching schema and [SETUP_NEW_MAC.md](./SETUP_NEW_MAC.md) for setting up a fresh Mac.

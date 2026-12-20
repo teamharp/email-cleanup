@@ -33,7 +33,9 @@ Rules live at `~/.local/share/icloud-mail-cleanup/rules.json` (or `--rules <path
       "older_than_days": null,
       "unread_only": false,
       "read_only": false,
-      "has_unsubscribe": null
+      "has_unsubscribe": null,
+      "has_attachments": null,
+      "attachment_extensions": []
     }
   ],
   "trash_rules": [
@@ -69,6 +71,6 @@ Rules live at `~/.local/share/icloud-mail-cleanup/rules.json` (or `--rules <path
    - Domain filters match exact domains and subdomains (`mail.shop.com` matches `shop.com`).
    - Sender display-name filters (`sender_name_contains`, `sender_name_regex`, `sender_name_excludes`) match case-insensitively against the cached `From` display name (`sender_name`), useful for shared healthcare/billing portals that use generic addresses like `no-reply@eclinicalmail.com`.
    - **Empty-rule safety guard:** A rule with no active criteria matches **nothing** (`subject_excludes` and `sender_name_excludes` alone do not count as positive match criteria).
-   - Optional filters: `read_only: true` (matches only already-read messages — ideal for filing human/transactional emails while keeping unread ones in `INBOX`; bypassed when `apply --ignore-read-only` or Web UI Archive Re-Sort Mode is active), `unread_only: true`, `sent_contact_only: true` (matches non-bulk 1:1 messages from recipients discovered in the user's `\Sent` folder), `older_than_days`, `older_than_hours` (e.g. `1` for expired one-time passcodes/magic login links), `subject_regex` (case-insensitive regex list matched against `Subject`), `has_unsubscribe`, and `subject_excludes` / `sender_name_excludes` (skip messages containing throwaway keywords, vet clinics, or promo/recovery-code false positives).
+   - Optional filters: `read_only: true` (matches only already-read messages — ideal for filing human/transactional emails while keeping unread ones in `INBOX`; bypassed when `apply --ignore-read-only` or Web UI Archive Re-Sort Mode is active), `unread_only: true`, `sent_contact_only: true` (matches non-bulk 1:1 messages from recipients discovered in the user's `\Sent` folder), `older_than_days`, `older_than_hours` (e.g. `1` for expired one-time passcodes/magic login links), `subject_regex` (case-insensitive regex list matched against `Subject`), `has_unsubscribe`, `has_attachments` (`true`/`false`), `attachment_extensions` (e.g. `[".pdf", ".zip", ".svg", ".pes", ".jef"]` — OR-matched against metadata parsed from read-only IMAP `BODYSTRUCTURE` during sync or `sync --backfill-attachments`), and `subject_excludes` / `sender_name_excludes` (skip messages containing throwaway keywords, vet clinics, or promo/recovery-code false positives).
    - **Built-in expired OTP/magic-link rule (`EXPIRED_OTP_TRASH_RULE`):** Included in `rules.example.json` and togglable in the Web UI; trashes one-time passcodes, Slack confirmation codes, and Claude/magic sign-in links older than 1 hour while excluding promo codes, recovery/backup codes, and password-change alerts.
 4. **`unsubscribe_approved`:** Only senders matching `sender_emails` or `sender_domains` that also have an RFC 8058 `List-Unsubscribe-Post: List-Unsubscribe=One-Click` header and an `https://` URL are targeted by the `unsubscribe` subcommand.
