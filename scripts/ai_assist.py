@@ -456,21 +456,67 @@ def parse_rule_proposal(raw: str | dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _validate_rule_warnings(rule: dict[str, Any], is_folder: bool) -> list[str]:
-    warnings: list[str] = []
+def rule_hard_errors(rule: dict[str, Any], is_folder: bool) -> list[str]:
+    """Return blocking validation errors that make a rule unsafe to save."""
+    errors: list[str] = []
     if is_folder and not str(rule.get("target_folder") or "").strip():
-        warnings.append("Missing target_folder.")
+        errors.append("Missing target_folder.")
     if not _rule_has_positive_criteria(rule):
-        warnings.append("Rule has no positive match criteria (will match nothing).")
+        errors.append("Rule has no positive match criteria (will match nothing).")
     for rkey in ("subject_regex", "sender_name_regex"):
         for pat in rule.get(rkey) or []:
             try:
                 re.compile(pat, re.IGNORECASE)
             except re.error as exc:
-                warnings.append(f"Invalid regex in {rkey}: {pat!r} ({exc})")
+                errors.append(f"Invalid regex in {rkey}: {pat!r} ({exc})")
+    return errors
+
+
+def _validate_rule_warnings(rule: dict[str, Any], is_folder: bool) -> list[str]:
+    warnings = list(rule_hard_errors(rule, is_folder=is_folder))
     if rule.get("sender_emails") and rule.get("root_domains"):
         warnings.append("Both sender_emails and root_domains are set — they are ANDed together.")
     return warnings
+
+
+def validate_selected_proposal_rules(
+    proposal: dict[str, Any],
+    selected_folder_indices: list[int] | None = None,
+    selected_trash_indices: list[int] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Filter selected proposal rules into valid folder/trash rules and human-readable rejection reasons."""
+    prop_folder = list(proposal.get("folder_rules") or [])
+    raw_f = (
+        [prop_folder[i] for i in selected_folder_indices if 0 <= i < len(prop_folder)]
+        if selected_folder_indices is not None
+        else prop_folder
+    )
+    prop_trash = list(proposal.get("trash_rules") or [])
+    raw_t = (
+        [prop_trash[i] for i in selected_trash_indices if 0 <= i < len(prop_trash)]
+        if selected_trash_indices is not None
+        else prop_trash
+    )
+
+    valid_f: list[dict[str, Any]] = []
+    valid_t: list[dict[str, Any]] = []
+    rejected: list[str] = []
+
+    for r in raw_f:
+        errs = rule_hard_errors(r, is_folder=True)
+        if errs:
+            rejected.append(f"{r.get('name') or 'Unnamed folder rule'}: {'; '.join(errs)}")
+        else:
+            valid_f.append(r)
+
+    for r in raw_t:
+        errs = rule_hard_errors(r, is_folder=False)
+        if errs:
+            rejected.append(f"{r.get('name') or 'Unnamed trash rule'}: {'; '.join(errs)}")
+        else:
+            valid_t.append(r)
+
+    return valid_f, valid_t, rejected
 
 
 def preview_rule_proposal(
@@ -588,17 +634,10 @@ def apply_rule_proposal(
     next_rules.setdefault("unsubscribe_approved", {"sender_emails": [], "sender_domains": []})
     next_cfg = copy.deepcopy(cfg or {})
 
-    prop_folder = list(proposal.get("folder_rules") or [])
-    sel_f = (
-        [prop_folder[i] for i in selected_folder_indices if 0 <= i < len(prop_folder)]
-        if selected_folder_indices is not None
-        else prop_folder
-    )
-    prop_trash = list(proposal.get("trash_rules") or [])
-    sel_t = (
-        [prop_trash[i] for i in selected_trash_indices if 0 <= i < len(prop_trash)]
-        if selected_trash_indices is not None
-        else prop_trash
+    sel_f, sel_t, _rejected = validate_selected_proposal_rules(
+        proposal,
+        selected_folder_indices=selected_folder_indices,
+        selected_trash_indices=selected_trash_indices,
     )
 
     if sel_f:

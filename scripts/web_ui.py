@@ -36,6 +36,7 @@ from ai_assist import (
     preview_rule_proposal,
     render_rule_assistant_prompt,
     save_gemini_api_key,
+    validate_selected_proposal_rules,
 )
 from calendar_invite import (
     LAUNCHD_LABEL,
@@ -1619,7 +1620,7 @@ def _build_html_page(session_token: str) -> str:
         <p class="subtitle">Design custom <code>Custom:</code> rules from your scanned headers and attachment metadata — without modifying universal defaults. Every proposed rule is previewed against your cached mail before saving.</p>
         <div class="field" style="max-width:none;">
           <label for="assistGoalInput">What would you like to organize?</label>
-          <input id="assistGoalInput" type="text" placeholder="e.g. Save all digital sewing/quilting pattern deliveries to Saved/Patterns, keep unread ones in INBOX, ignore newsletters">
+          <input id="assistGoalInput" type="text" placeholder="e.g. Save digital download deliveries and PDF receipts to Saved/Downloads, keep unread ones in INBOX, ignore newsletters">
         </div>
         <div class="row-gap" style="flex-wrap:wrap;margin-bottom:10px;">
           <button id="assistCopyPromptBtn" class="btn" type="button">Copy Prompt for Gemini / Antigravity</button>
@@ -2067,8 +2068,8 @@ def _build_html_page(session_token: str) -> str:
       </div>
     </div>
     <div class="field" style="max-width:none;">
-      <label for="editRuleAttachExts">Attachment Extensions <span class="muted">(comma separated, e.g. .pdf, .zip, .svg, .pes, .jef)</span></label>
-      <input id="editRuleAttachExts" type="text" placeholder=".pdf, .zip, .svg, .pes, .jef">
+      <label for="editRuleAttachExts">Attachment Extensions <span class="muted">(comma separated, e.g. .pdf, .zip, .docx, .xlsx, .csv)</span></label>
+      <input id="editRuleAttachExts" type="text" placeholder=".pdf, .zip, .docx, .xlsx, .csv">
     </div>
     <div class="row-gap" style="gap:18px;margin-bottom:10px;">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
@@ -4752,11 +4753,24 @@ const TOPIC_SPECS = {topics_js};
     }}
     // Yield a paint frame so the browser immediately renders the greyed-out spinner state
     await new Promise((r) => window.requestAnimationFrame(() => setTimeout(r, 0)));
+    let restored = false;
+    const restoreTriggerButtons = () => {{
+      if (restored) return;
+      restored = true;
+      for (const s of snapshots) {{
+        s.el.disabled = s.disabled;
+        s.el.removeAttribute("aria-busy");
+        if (s.el.innerHTML.includes("Calculating preview...")) {{
+          s.el.innerHTML = s.html;
+        }}
+      }}
+    }};
     try {{
       const rulesObj = buildRulesFromSelections();
       const res = await api("/api/rules/save", "POST", {{ rules: rulesObj, folder: activeFolder, ignore_read_only: ignoreReadOnly }});
       state.rules = rulesObj;
       state.dry_run_summary = res.dry_run;
+      restoreTriggerButtons();
       renderSimpleView();
       renderRules();
       const dr = res.dry_run;
@@ -4790,13 +4804,7 @@ const TOPIC_SPECS = {topics_js};
       window.alert("Could not build cleanup preview: " + (err && err.message ? err.message : err));
     }} finally {{
       dryRunOpening = false;
-      for (const s of snapshots) {{
-        s.el.disabled = s.disabled;
-        s.el.removeAttribute("aria-busy");
-        if (s.el.innerHTML.includes("Calculating preview...")) {{
-          s.el.innerHTML = s.html;
-        }}
-      }}
+      restoreTriggerButtons();
     }}
   }}
 
@@ -5294,6 +5302,9 @@ const TOPIC_SPECS = {topics_js};
           document.getElementById("assistProposalText").value = res.prompt;
           fb.textContent = "Prompt placed in text box below.";
         }}
+        if (res.context_summary && res.context_summary.total_messages > 0 && res.context_summary.attachments_sampled === 0) {{
+          fb.textContent += " (Tip: run 'sync --backfill-attachments' first to populate attachment metadata for already-cached mail.)";
+        }}
       }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
     }});
   }}
@@ -5303,14 +5314,25 @@ const TOPIC_SPECS = {topics_js};
       const fb = document.getElementById("assistFeedback");
       const goal = document.getElementById("assistGoalInput").value.trim();
       if (!goal) {{ fb.textContent = "Describe what you want to organize first."; return; }}
-      assistChatHistory.push({{ role: "user", text: goal }});
+      const nextHistory = [...assistChatHistory, {{ role: "user", text: goal }}];
+      const origHtml = assistChatSendBtn.innerHTML;
+      const origDisabled = assistChatSendBtn.disabled;
+      assistChatSendBtn.disabled = true;
+      assistChatSendBtn.setAttribute("aria-busy", "true");
+      assistChatSendBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span>Asking Gemini...';
       fb.textContent = "Asking Gemini and previewing proposed rules against your cache...";
       try {{
-        const res = await api("/api/assist/chat", "POST", {{ folder: activeFolder, messages: assistChatHistory }});
-        assistChatHistory.push({{ role: "model", text: JSON.stringify(res.proposal) }});
+        const res = await api("/api/assist/chat", "POST", {{ folder: activeFolder, messages: nextHistory }});
+        assistChatHistory = [...nextHistory, {{ role: "model", text: JSON.stringify(res.proposal) }}];
         renderAssistPreview(res.proposal, res.preview);
         fb.textContent = "Preview ready! Review matches and click Save Selected Custom Rules.";
-      }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
+      }} catch (err) {{
+        fb.textContent = "Error: " + err.message;
+      }} finally {{
+        assistChatSendBtn.disabled = origDisabled;
+        assistChatSendBtn.removeAttribute("aria-busy");
+        assistChatSendBtn.innerHTML = origHtml;
+      }}
     }});
   }}
   const assistPreviewPasteBtn = document.getElementById("assistPreviewPasteBtn");
@@ -5341,7 +5363,10 @@ const TOPIC_SPECS = {topics_js};
           apply_vip_keywords: document.getElementById("assistApplyVipChk").checked,
           apply_legacy_map: document.getElementById("assistApplyLegacyChk").checked,
         }});
-        fb.textContent = `Saved ${{res.added_folder_rules}} folder rule(s) and ${{res.added_trash_rules}} trash rule(s) to rules.json.`;
+        const skippedMsg = (res.rejected_rules && res.rejected_rules.length)
+          ? ` Skipped ${{res.rejected_rules.length}} invalid rule(s): ${{res.rejected_rules.join("; ")}}`
+          : "";
+        fb.textContent = `Saved ${{res.added_folder_rules}} folder rule(s) and ${{res.added_trash_rules}} trash rule(s) to rules.json.${{skippedMsg}}`;
         document.getElementById("assistPreviewBox").classList.add("hidden");
         await loadInitial();
       }} catch (err) {{ fb.textContent = "Error: " + err.message; }}
@@ -5376,7 +5401,10 @@ const TOPIC_SPECS = {topics_js};
       }}
       const rowsHtml = sweepFoldersCache.map((f) => {{
         const curMap = String(f.current_mapping || "");
-        const mode = curMap.toLowerCase() === "keep" ? "skip" : (curMap ? "custom" : "fallback");
+        const curLow = curMap.toLowerCase();
+        const mode = (curLow === "keep" || curLow === "__keep__" || curLow === "skip")
+          ? "skip"
+          : ((curLow === "rules_only" || curLow === "__rules_only__") ? "rules_only" : (curMap ? "custom" : "fallback"));
         const destVal = mode === "custom" ? curMap : (f.default_saved_dest || "");
         const cntLabel = f.server_count != null ? f.server_count : f.cached_count;
         return `<tr class="sweep-folder-row" data-folder="${{esc(f.name)}}">
@@ -6880,16 +6908,33 @@ def start_ui_server(
                     return
                 sel_f = body.get("selected_folder_indices")
                 sel_t = body.get("selected_trash_indices")
+                sel_f_list = [int(i) for i in sel_f] if isinstance(sel_f, list) else None
+                sel_t_list = [int(i) for i in sel_t] if isinstance(sel_t, list) else None
                 apply_vip = bool(body.get("apply_vip_keywords", True))
                 apply_lm = bool(body.get("apply_legacy_map", True))
+                valid_f, valid_t, rejected = validate_selected_proposal_rules(
+                    proposal,
+                    selected_folder_indices=sel_f_list,
+                    selected_trash_indices=sel_t_list,
+                )
+                has_non_rule_updates = bool(
+                    (apply_vip and proposal.get("vip_subject_keywords"))
+                    or (apply_lm and proposal.get("legacy_folder_map"))
+                )
+                if rejected and not valid_f and not valid_t and not has_non_rule_updates:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "; ".join(rejected), "rejected_rules": rejected},
+                    )
+                    return
                 cfg = load_config(cur_config_path)
                 existing_rules = load_rules(cur_rules_path) if cur_rules_path.exists() else {}
                 next_rules, next_cfg = apply_rule_proposal(
                     existing_rules,
                     cfg,
                     proposal,
-                    selected_folder_indices=[int(i) for i in sel_f] if isinstance(sel_f, list) else None,
-                    selected_trash_indices=[int(i) for i in sel_t] if isinstance(sel_t, list) else None,
+                    selected_folder_indices=sel_f_list,
+                    selected_trash_indices=sel_t_list,
                     apply_vip_keywords=apply_vip,
                     apply_legacy_map=apply_lm,
                 )
@@ -6898,9 +6943,15 @@ def start_ui_server(
                 os.chmod(cur_rules_path, 0o600)
                 if apply_lm and proposal.get("legacy_folder_map"):
                     save_config_settings(cur_config_path, {"legacy_folder_map": next_cfg.get("legacy_folder_map", {})})
-                added_f = len(sel_f) if isinstance(sel_f, list) else len(proposal.get("folder_rules") or [])
-                added_t = len(sel_t) if isinstance(sel_t, list) else len(proposal.get("trash_rules") or [])
-                self._send_json(HTTPStatus.OK, {"ok": True, "added_folder_rules": added_f, "added_trash_rules": added_t})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "added_folder_rules": len(valid_f),
+                        "added_trash_rules": len(valid_t),
+                        "rejected_rules": rejected,
+                    },
+                )
                 return
 
             if parsed.path in ("/api/sweep/preview", "/api/sweep/execute"):
@@ -6912,6 +6963,11 @@ def start_ui_server(
                 delete_empty = bool(body.get("delete_empty_folders", False))
                 _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, cur_rules_path = _active_context()
 
+                def _pop_ci(mapping: dict[str, str], key: str) -> None:
+                    key_l = key.lower()
+                    for existing_k in [k for k in mapping if str(k).strip().lower() == key_l]:
+                        mapping.pop(existing_k, None)
+
                 def _build_sweep_map(base_cfg: dict[str, Any]) -> tuple[list[tuple[str, str, str]], dict[str, str]]:
                     lm = dict(base_cfg.get("legacy_folder_map") or {}) if isinstance(base_cfg.get("legacy_folder_map"), dict) else {}
                     active: list[tuple[str, str, str]] = []
@@ -6921,12 +6977,17 @@ def start_ui_server(
                         nm = str(spec.get("name") or "").strip()
                         mode = str(spec.get("mode") or "fallback").strip().lower()
                         tf = str(spec.get("target_folder") or "").strip()
-                        if not nm or mode == "skip":
+                        if not nm:
+                            continue
+                        _pop_ci(lm, nm)
+                        if mode == "skip":
+                            lm[nm] = "keep"
                             continue
                         if mode == "rules_only":
-                            lm[nm] = "keep"
+                            lm[nm] = "rules_only"
                         elif mode == "custom" and tf:
                             lm[nm] = tf
+                        # mode == "fallback" leaves no override in lm (cleared above)
                         active.append((nm, mode, tf))
                     return active, lm
 
@@ -6935,7 +6996,7 @@ def start_ui_server(
                     cs = resolve_connection_settings(cfg)
                     folder_prefix = cs.get("folder_prefix") or "Saved"
                     active_specs, next_lm = _build_sweep_map(cfg)
-                    if next_lm != (cfg.get("legacy_folder_map") or {}):
+                    if is_exec and next_lm != (cfg.get("legacy_folder_map") or {}):
                         save_config_settings(cur_config_path, {"legacy_folder_map": next_lm})
                     rules_obj = load_rules(cur_rules_path) if cur_rules_path.exists() else {}
                     conn = init_db(cur_db_path)
@@ -6991,6 +7052,9 @@ def start_ui_server(
 
                         run_id = make_run_id()
                         total_moved_ok = 0
+                        uv_skipped: set[str] = {
+                            src for src, plan in plans if plan.get("skipped_folder")
+                        }
                         email_addr, app_pw = load_credentials(cur_config_path)
                         with create_imap_client(email_addr, app_pw, cfg) as client:
                             live_folders = client.list_folders(include_status=False)
@@ -6998,9 +7062,24 @@ def start_ui_server(
                             if not trash_folder:
                                 raise RuntimeError("Could not detect IMAP Trash folder.")
                             for i, (src, plan) in enumerate(plans):
+                                if plan.get("skipped_folder"):
+                                    continue
                                 ops = [("move", d, items) for d, items in plan["folder_moves"].items()]
                                 if plan["trash_matches"]:
                                     ops.append(("trash", trash_folder, plan["trash_matches"]))
+                                if not ops:
+                                    prog_fn(50 + int(((i + 1) / max(len(plans), 1)) * 45), f"Swept {src}...")
+                                    continue
+                                cached_uv = get_folder_uidvalidity(conn, src)
+                                _, live_uv = client.select_folder(src, readonly=True)
+                                if (cached_uv is None and live_uv > 0) or (
+                                    cached_uv is not None and cached_uv != live_uv
+                                ):
+                                    log_fn(
+                                        f"WARNING: Skipping {src!r} because UIDVALIDITY changed or was not verified ({cached_uv} -> {live_uv})."
+                                    )
+                                    uv_skipped.add(src)
+                                    continue
                                 for action_kind, dest_folder, items in ops:
                                     resolved_dest = client.normalize_folder_name(dest_folder, live_folders)
                                     by_uid = {int(it["msg"]["uid"]): it for it in items}
@@ -7034,6 +7113,9 @@ def start_ui_server(
                                 prog_fn(50 + int(((i + 1) / max(len(plans), 1)) * 45), f"Swept {src}...")
                             if delete_empty:
                                 for src in sorted(target_names, key=lambda n: (-max(n.count("/"), n.count(".")), n.lower())):
+                                    if src in uv_skipped:
+                                        log_fn(f"Kept folder {src} (skipped or UIDVALIDITY mismatch)")
+                                        continue
                                     ok_del, detail_del = client.delete_empty_folder(src)
                                     if ok_del:
                                         delete_folder_record(conn, src)

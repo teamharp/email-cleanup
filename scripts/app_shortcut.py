@@ -208,7 +208,7 @@ def build_app_icon_icns(out_icns: Path) -> bool:
 def build_info_plist(
     app_name: str,
     bundle_id: str = "com.teamharp.mail-cleanup-ui",
-    version: str = "1.3.0",
+    version: str = "1.4.0",
     has_icon: bool = True,
 ) -> str:
     """Return XML Info.plist content for a background-less launcher app."""

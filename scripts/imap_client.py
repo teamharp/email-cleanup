@@ -812,6 +812,25 @@ def _extract_param_map(param_list: Any) -> dict[str, str]:
     return out
 
 
+def _get_rfc2231_param(param_map: dict[str, str], base_key: str) -> str:
+    """Return a parameter value, reassembling RFC 2231 multi-segment continuations (e.g. filename*0*, filename*1*)."""
+    key = base_key.strip().lower()
+    if param_map.get(key):
+        return param_map[key]
+    if param_map.get(f"{key}*"):
+        return param_map[f"{key}*"]
+    pat = re.compile(rf"^{re.escape(key)}\*(\d+)\*?$")
+    segments: list[tuple[int, str]] = []
+    for k, v in param_map.items():
+        m = pat.match(k)
+        if m and v:
+            segments.append((int(m.group(1)), v))
+    if not segments:
+        return ""
+    segments.sort(key=lambda pair: pair[0])
+    return "".join(v for _, v in segments)
+
+
 def _collect_bodystructure_filenames(node: Any, out: list[str]) -> None:
     """Recursively collect attachment filenames from a parsed IMAP BODYSTRUCTURE node."""
     if not isinstance(node, list) or not node:
@@ -863,20 +882,16 @@ def _collect_bodystructure_filenames(node: Any, out: list[str]) -> None:
     raw_fname = ""
     if disp_type == "attachment":
         raw_fname = (
-            disp_params.get("filename")
-            or disp_params.get("filename*")
-            or params.get("name")
-            or params.get("name*")
+            _get_rfc2231_param(disp_params, "filename")
+            or _get_rfc2231_param(params, "name")
             or ""
         )
     else:
         if media_type in {"text"} and media_subtype in {"plain", "html"}:
             return
         cand_name = (
-            params.get("name")
-            or params.get("name*")
-            or disp_params.get("filename")
-            or disp_params.get("filename*")
+            _get_rfc2231_param(params, "name")
+            or _get_rfc2231_param(disp_params, "filename")
             or ""
         )
         if cand_name:
@@ -939,9 +954,10 @@ def parse_bodystructure_response(raw_data: list[Any]) -> list[dict[str, Any]]:
             while idx < total and isinstance(raw_data[idx], tuple):
                 t = raw_data[idx]
                 if len(t) >= 1 and isinstance(t[0], bytes):
-                    parts.append(t[0])
+                    t_head = re.sub(rb"\{\d+\}\s*$", b"", t[0]) if (len(t) >= 2 and isinstance(t[1], bytes)) else t[0]
+                    parts.append(t_head)
                 if len(t) >= 2 and isinstance(t[1], bytes):
-                    parts.append(b'"' + t[1].replace(b'\\', b'\\\\').replace(b'"', b'\\"') + b'"')
+                    parts.append(_quote_imap_literal_as_string(t[1]))
                 idx += 1
             if idx < total and isinstance(raw_data[idx], bytes):
                 parts.append(raw_data[idx])
@@ -1188,17 +1204,20 @@ def parse_fetch_response(raw_data: list[Any], folder: str) -> list[dict[str, Any
         if isinstance(item, tuple) and len(item) >= 2:
             meta_parts: list[bytes] = []
             header_bytes = b""
-            # Accumulate tuples if a literal appeared inside BODYSTRUCTURE before BODY[HEADER.FIELDS ...]
+            has_header = False
+            # Accumulate tuples belonging to the same message, handling BODYSTRUCTURE literals
+            # whether they appear before or after BODY[HEADER.FIELDS ...].
             while idx < total and isinstance(raw_data[idx], tuple) and len(raw_data[idx]) >= 2:
                 t_meta = raw_data[idx][0] if isinstance(raw_data[idx][0], bytes) else b""
                 t_data = raw_data[idx][1] if isinstance(raw_data[idx][1], bytes) else b""
+                if meta_parts and re.match(rb"^\d+\s*\(", t_meta.lstrip()):
+                    break
                 idx += 1
                 if re.search(rb"BODY\[HEADER", t_meta, re.IGNORECASE):
                     meta_parts.append(t_meta)
                     header_bytes = t_data
-                    break
-                # Peek ahead: if next tuple is part of the same message (no leading seq FETCH) or
-                # this tuple ends with a BODYSTRUCTURE literal, keep accumulating.
+                    has_header = True
+                    continue
                 next_is_same_msg = (
                     idx < total
                     and isinstance(raw_data[idx], tuple)
@@ -1206,16 +1225,21 @@ def parse_fetch_response(raw_data: list[Any], folder: str) -> list[dict[str, Any
                     and isinstance(raw_data[idx][0], bytes)
                     and not re.match(rb"^\d+\s*\(", raw_data[idx][0].lstrip())
                 )
-                if next_is_same_msg:
-                    meta_parts.append(t_meta)
+                combined_so_far = b" ".join(meta_parts + [t_meta])
+                if has_header or next_is_same_msg or re.search(rb"\bBODYSTRUCTURE\b", combined_so_far, re.IGNORECASE):
+                    meta_parts.append(re.sub(rb"\{\d+\}\s*$", b"", t_meta))
                     meta_parts.append(_quote_imap_literal_as_string(t_data))
                     continue
                 meta_parts.append(t_meta)
                 header_bytes = t_data
-                break
+                has_header = True
 
-            # iCloud/Dovecot can emit UID/FLAGS in the trailing bytes element after literal
-            if idx < total and isinstance(raw_data[idx], bytes):
+            # iCloud/Dovecot can emit UID/FLAGS or closing BODYSTRUCTURE parens in trailing bytes
+            if (
+                idx < total
+                and isinstance(raw_data[idx], bytes)
+                and not re.match(rb"^\d+\s*\(", raw_data[idx].lstrip())
+            ):
                 meta_parts.append(raw_data[idx])
                 idx += 1
 

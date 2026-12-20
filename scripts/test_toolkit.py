@@ -3451,6 +3451,218 @@ class TestWebUiServer(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_pr1_review_regressions(self) -> None:
+        import ai_assist
+        import icloud_mail
+
+        # 1. BODYSTRUCTURE appearing AFTER BODY[HEADER.FIELDS ...] with an IMAP literal + RFC 2231 continuations
+        hdr = (
+            b"From: Sender <s@example.com>\r\n"
+            b"Subject: Reordered fetch\r\n"
+            b"Date: Sun, 20 Dec 2026 10:00:00 +0000\r\n\r\n"
+        )
+        raw_reordered = [
+            (
+                b"15 (UID 555 FLAGS (\\Seen) BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {90}",
+                hdr,
+            ),
+            (
+                b' BODYSTRUCTURE (("application" "pdf" NIL NIL NIL "base64" 2048 NIL ("attachment" ("filename" {21}',
+                b"Invoice_After_Hdr.pdf",
+            ),
+            b")) NIL NIL))",
+            (
+                b"16 (UID 556 FLAGS (\\Seen) BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {90}",
+                hdr,
+            ),
+            b' BODYSTRUCTURE (("application" "pdf" NIL NIL NIL "base64" 1024 NIL ("attachment" ("filename*0*" "utf-8\'\'My%20Long%20" "filename*1*" "Report%202026.pdf")) NIL NIL)))',
+        ]
+        parsed = imap_client.parse_fetch_response(raw_reordered, "INBOX")
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["uid"], 555)
+        self.assertEqual(json.loads(parsed[0]["attachment_names"]), ["Invoice_After_Hdr.pdf"])
+        self.assertEqual(parsed[1]["uid"], 556)
+        self.assertEqual(json.loads(parsed[1]["attachment_names"]), ["My Long Report 2026.pdf"])
+
+        # 2. select_cached_attachment_uids pre-filtering by extension
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_p = td_path / "mail_cache.db"
+            cfg_p = td_path / "config.json"
+            rules_p = td_path / "rules.json"
+            cfg_p.write_text(
+                json.dumps({"folder_prefix": "Saved", "legacy_folder_map": {"KeepMe": "keep", "RulesOnly": "rules_only"}}),
+                encoding="utf-8",
+            )
+            rules_p.write_text(json.dumps(rules.DEFAULT_RULES_TEMPLATE), encoding="utf-8")
+
+            c = db.init_db(db_p)
+            try:
+                db.upsert_folder(c, "INBOX", 1, "", 3, "2026-12-20T00:00:00+00:00")
+                db.upsert_folder(c, "KeepMe", 2, "", 1, "2026-12-20T00:00:00+00:00")
+                db.upsert_folder(c, "RulesOnly", 3, "", 1, "2026-12-20T00:00:00+00:00")
+                base_msg = {
+                    "folder": "INBOX",
+                    "message_id": "<m@ex.com>",
+                    "from_raw": "A <a@ex.com>",
+                    "sender_name": "A",
+                    "sender_email": "a@ex.com",
+                    "sender_domain": "ex.com",
+                    "root_domain": "ex.com",
+                    "to_raw": "u@ex.com",
+                    "subject": "Files",
+                    "date_raw": "",
+                    "date_utc": "2026-12-10T00:00:00+00:00",
+                    "internal_date": "",
+                    "size_bytes": 500,
+                    "flags": "\\Seen",
+                    "is_unread": 0,
+                    "is_flagged": 0,
+                    "list_unsubscribe_raw": "",
+                    "unsub_http_urls": "[]",
+                    "unsub_mailto_urls": "[]",
+                    "one_click": 0,
+                    "list_id": "",
+                    "precedence": "",
+                }
+                db.upsert_messages(
+                    c,
+                    [
+                        {**base_msg, "uid": 10, "has_attachments": 1, "attachment_names": ["doc.pdf"], "attachment_exts": [".pdf"]},
+                        {**base_msg, "uid": 20, "has_attachments": 1, "attachment_names": ["pic.png"], "attachment_exts": [".png"]},
+                        {**base_msg, "uid": 30, "has_attachments": 0, "attachment_names": [], "attachment_exts": []},
+                        {**base_msg, "folder": "KeepMe", "uid": 1, "subject": "Promo deal"},
+                        {**base_msg, "folder": "RulesOnly", "uid": 2, "subject": "Promo deal"},
+                    ],
+                )
+                matched, total_cached, total_with_att = icloud_mail.select_cached_attachment_uids(c, "INBOX", {".pdf", ".zip"})
+                self.assertEqual(matched, [10])
+                self.assertEqual(total_cached, 3)
+                self.assertEqual(total_with_att, 2)
+            finally:
+                c.close()
+
+            # 3. plan_legacy_folder_migration: 'keep' skips rules/trash entirely; 'rules_only' runs rules with no fallback
+            test_rules = {
+                "folder_rules": [{"name": "Custom: Match", "target_folder": "Saved/Matched", "subject_contains": ["promo"]}],
+                "trash_rules": [{"name": "TrashPromo", "subject_contains": ["deal"]}],
+            }
+            msgs_sample = [{"folder": "KeepMe", "uid": 1, "sender_email": "a@ex.com", "subject": "Promo deal", "is_unread": 0, "is_flagged": 0}]
+            p_skip = icloud_mail.plan_legacy_folder_migration(
+                msgs_sample, test_rules, "KeepMe", folder_prefix="Saved",
+                custom_map={"KeepMe": "keep"}, default_fallback_to_saved=True,
+            )
+            self.assertTrue(p_skip.get("skipped_folder"))
+            self.assertEqual(p_skip["total_folder_moves"], 0)
+            self.assertEqual(p_skip["total_trash_moves"], 0)
+            self.assertEqual(p_skip["unmatched_remaining"], 1)
+
+            msgs_ro = [
+                {"folder": "RulesOnly", "uid": 2, "sender_email": "a@ex.com", "subject": "Promo deal", "is_unread": 0, "is_flagged": 0},
+                {"folder": "RulesOnly", "uid": 3, "sender_email": "a@ex.com", "subject": "Unmatched note", "is_unread": 0, "is_flagged": 0},
+            ]
+            p_ro = icloud_mail.plan_legacy_folder_migration(
+                msgs_ro, test_rules, "RulesOnly", folder_prefix="Saved",
+                custom_map={"RulesOnly": "rules_only"}, default_fallback_to_saved=True,
+            )
+            self.assertFalse(p_ro.get("skipped_folder"))
+            self.assertEqual(p_ro["total_folder_moves"], 1)
+            self.assertIn("Saved/Matched", p_ro["folder_moves"])
+            self.assertEqual(p_ro["unmatched_remaining"], 1)
+
+            # 4. apply_rule_proposal drops invalid regex & missing target_folder
+            bad_prop = ai_assist.parse_rule_proposal(
+                {
+                    "folder_rules": [
+                        {"name": "BadRegex", "target_folder": "Saved/Bad", "subject_regex": ["[unclosed"]},
+                        {"name": "NoDest", "target_folder": "", "subject_contains": ["hi"]},
+                        {"name": "GoodRule", "target_folder": "Saved/Good", "subject_contains": ["ok"]},
+                    ],
+                    "trash_rules": [],
+                }
+            )
+            merged_r, _ = ai_assist.apply_rule_proposal({}, {}, bad_prop)
+            merged_names = [fr["name"] for fr in merged_r["folder_rules"]]
+            self.assertEqual(merged_names, ["Custom: GoodRule"])
+
+            # 5. Web UI /api/assist/apply validation + /api/sweep/folders & read-only /api/sweep/preview
+            cli = SCRIPTS_DIR / "icloud_mail.py"
+            srv, url, tok = web_ui.start_ui_server(
+                data_dir=td_path, db_path=db_p, config_path=cfg_p, rules_path=rules_p, cli_script_path=cli, port=0
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = url.split("/?token=", 1)[0]
+            headers = {"Content-Type": "application/json", "X-CSRF-Token": tok}
+            try:
+                # All-invalid apply -> HTTP 400
+                req_bad = urllib.request.Request(
+                    f"{base}/api/assist/apply",
+                    data=json.dumps({"proposal": bad_prop, "selected_folder_indices": [0, 1]}).encode("utf-8"),
+                    method="POST",
+                    headers=headers,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                self.assertEqual(ctx_err.exception.code, 400)
+
+                # Mixed valid + invalid apply -> accurate counts + rejected_rules
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/assist/apply",
+                        data=json.dumps({"proposal": bad_prop, "selected_folder_indices": [0, 1, 2]}).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    ),
+                    timeout=5,
+                ) as r:
+                    ap = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(ap["added_folder_rules"], 1)
+                self.assertEqual(len(ap["rejected_rules"]), 2)
+
+                # /api/sweep/folders preserves 'keep' and 'rules_only'
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/sweep/folders", headers=headers), timeout=5
+                ) as r:
+                    sw_f = json.loads(r.read().decode("utf-8"))
+                by_name = {f["name"]: f["current_mapping"] for f in sw_f["folders"]}
+                self.assertEqual(by_name["KeepMe"], "keep")
+                self.assertEqual(by_name["RulesOnly"], "rules_only")
+
+                # /api/sweep/preview MUST NOT mutate config.json
+                cfg_before = cfg_p.read_text(encoding="utf-8")
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/sweep/preview",
+                        data=json.dumps(
+                            {
+                                "sync_first": False,
+                                "folders": [
+                                    {"name": "KeepMe", "mode": "fallback", "target_folder": "Saved/KeepMe"},
+                                    {"name": "RulesOnly", "mode": "custom", "target_folder": "Saved/CustomRO"},
+                                ],
+                            }
+                        ).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    ),
+                    timeout=5,
+                ) as r:
+                    job_id = json.loads(r.read().decode("utf-8"))["job_id"]
+                for _ in range(50):
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/api/job/{job_id}", headers=headers), timeout=5
+                    ) as r:
+                        jb = json.loads(r.read().decode("utf-8"))
+                    if jb.get("status") in ("done", "failed", "error"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(jb.get("status"), "done")
+                self.assertEqual(cfg_p.read_text(encoding="utf-8"), cfg_before)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
