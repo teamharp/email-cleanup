@@ -533,6 +533,7 @@ def preview_rule_proposal(
         "protect_unread_recent_days": int(base_settings.get("protect_unread_recent_days", 0) or 0),
         "file_only_when_read": False,
         "protect_sent_contacts": bool(base_settings.get("protect_sent_contacts", True)),
+        "protect_important_notices": bool(base_settings.get("protect_important_notices", True)),
     }
     sent_keys = set(sent_contacts.keys()) if isinstance(sent_contacts, dict) else set()
 

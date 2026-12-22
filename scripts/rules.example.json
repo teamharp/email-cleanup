@@ -3,7 +3,8 @@
     "protect_flagged": true,
     "protect_unread_recent_days": 14,
     "file_only_when_read": false,
-    "protect_sent_contacts": true
+    "protect_sent_contacts": true,
+    "protect_important_notices": true
   },
   "vip_allowlist": {
     "emails": [],
@@ -166,7 +167,32 @@
         "flight confirmation",
         "secure file",
         "qr code",
-        "free "
+        "free ",
+        "door code",
+        "gate code",
+        "garage code",
+        "entry code",
+        "building code",
+        "room code",
+        "cabin code",
+        "lockbox code",
+        "locker code",
+        "keypad code",
+        "alarm code",
+        "wifi code",
+        "wi-fi code",
+        "pickup code",
+        "pick-up code",
+        "delivery code",
+        "booking code",
+        "reservation code",
+        "check-in code",
+        "rental code",
+        "redemption code",
+        "gift code",
+        "gift card code",
+        "claim code",
+        "zip code"
       ],
       "older_than_hours": 1,
       "older_than_days": null,
@@ -225,7 +251,8 @@
       "name": "Recovery & Backup Codes (Read Only)",
       "read_only": true,
       "subject_regex": [
-        "\\b(?:recovery|backup)\\s+codes?\\b"
+        "\\b(?:recovery|backup)\\s+codes?\\b.{0,40}\\b(?:used|viewed|downloaded|changed|updated)\\b",
+        "^\\d{4,10}\\s+is\\s+your\\b.{0,40}\\brecovery\\s+code\\b"
       ]
     },
     {
@@ -253,17 +280,19 @@
       "name": "Surveys, Feedback & Review Requests",
       "subject_regex": [
         "\\b(survey|questionnaire)\\b",
-        "\\bfeedback\\b",
+        "\\b(?:would\\s+(?:like|love)|we\\s+(?:want|welcome|need|love|value|appreciate)|we.d\\s+(?:love|like|appreciate|value)|wants|values|appreciates|provide|share|leave|give\\s+us|send\\s+us|submit)\\s+(?:us\\s+)?(?:your\\s+|some\\s+)?(?:quick\\s+|honest\\s+)?feedback\\b(?!\\s+on\\s+(?:the|my|our|this|these|that)\\b)",
+        "\\b(?:customer|guest|patient|visit|purchase|product|service|order|delivery|stay)\\s+feedback\\b",
+        "\\byour\\s+feedback\\s+(?:matters|counts|helps|is\\s+(?:important|valuable|requested))\\b",
+        "\\bfeedback\\s+(?:request|requested|survey)\\b",
         "\\bhow\\s+(was|did\\s+we\\s+do|likely\\s+are\\s+you\\s+to\\s+recommend|would\\s+you\\s+rate)\\b",
         "\\b(rate|review)\\s+(?:your\\s+(?:recent\\s+)?(?:purchase|experience|stay|visit|service|delivery|product)|us|our\\s+service)\\b",
-        "\\b(we\\s+value|we.d\\s+appreciate|share)\\s+your\\s+(opinion|feedback|thoughts)\\b",
+        "\\b(we\\s+value|we.d\\s+appreciate|share)\\s+your\\s+(opinion|thoughts)\\b",
         "\\b(would\\s+like|values?)\\s+your\\s+opinion\\b",
         "\\byour\\s+(voice|opinion)\\s+matters\\b",
         "\\bwhat\\s+did\\s+you\\s+think\\b",
         "\\blove\\s+to\\s+hear\\s+how\\s+it\\s+went\\b",
         "\\bare\\s+you\\s+enjoying\\s+your\\b",
         "\\btell\\s+us\\s+about\\s+your\\b",
-        "\\btakes?\\s+\\d+\\s+minutes?\\b",
         "\\bwould\\s+like\\s+to\\s+hear\\s+from\\s+you\\b"
       ],
       "subject_excludes": [
@@ -275,14 +304,19 @@
         "ticket",
         "incident",
         "case #",
-        "service request"
+        "service request",
+        "land survey",
+        "property survey",
+        "boundary survey",
+        "site survey"
       ]
     },
     {
       "name": "Privacy Policy & Terms Updates",
       "subject_regex": [
-        "\\b(updat\\w*|changes?\\s+to|change\\s+to|review)\\b.{0,50}\\b(privacy|terms|agreement|policies|policy)\\b",
-        "\\b(privacy|terms|policy|policies|agreement)\\b.{0,30}\\bupdat\\w*"
+        "\\b(?:updat\\w*|changes?)\\b.{0,40}\\b(?:privacy|cookie\\s+policy|terms\\s+(?:of|and|&)|(?:user|subscriber|member)\\s+(?:agreement|terms)|our\\s+(?:terms|policy|policies|agreement))",
+        "\\bupdates?\\s+to\\s+[\\w\u2019'.&-]+\\s+policies\\b",
+        "\\b(?:privacy\\s+(?:policy|notice)|terms\\s+(?:of\\s+\\w+|(?:and|&)\\s+conditions)|user\\s+agreement)\\b.{0,30}\\bupdat\\w*"
       ],
       "subject_excludes": [
         "password",
@@ -295,8 +329,18 @@
       "name": "Class-Action Settlement Notices",
       "subject_regex": [
         "\\bclass\\s+action\\b",
-        "\\blitigation\\b",
         "\\bmedical\\s+monitoring\\s+program\\b"
+      ],
+      "subject_excludes": [
+        "payment",
+        "paid",
+        "your claim",
+        "claim number",
+        "claim deadline",
+        "deadline",
+        "approved",
+        "distribution",
+        "settlement check"
       ]
     },
     {

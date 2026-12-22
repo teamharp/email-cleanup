@@ -424,6 +424,120 @@ class TestDbRulesAndReports(unittest.TestCase):
         trashed_uids = {it["msg"]["uid"] for it in plan["trash_matches"]}
         self.assertEqual(trashed_uids, {2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 22})
 
+    @staticmethod
+    def _msg(uid: int, sender: str, subject: str, unread: int = 1, **extra: object) -> dict:
+        dom = sender.split("@")[-1]
+        return {
+            "uid": uid,
+            "sender_email": sender,
+            "sender_domain": dom,
+            "root_domain": imap_client.extract_root_domain(dom),
+            "subject": subject,
+            "is_unread": unread,
+            "is_flagged": 0,
+            "date_utc": "2026-01-01T00:00:00+00:00",
+            **extra,
+        }
+
+    def test_unread_mail_waiting_for_filing_never_falls_through_to_trash(self) -> None:
+        cfg = {
+            "settings": {},
+            "folder_rules": [
+                {"name": "Insurance", "target_folder": "Insurance", "root_domains": ["insurer.example"], "read_only": True},
+                {"name": "Claims now", "target_folder": "Claims", "subject_contains": ["claim 77"]},
+            ],
+            "trash_rules": [{"name": "Policy", "subject_contains": ["policy", "claim"]}],
+        }
+        msgs = [
+            self._msg(1, "a@insurer.example", "Change to your policy"),
+            self._msg(2, "a@insurer.example", "Change to your policy", unread=0),
+            self._msg(3, "a@insurer.example", "Claim 77"),
+            self._msg(4, "a@other.example", "Policy news"),
+        ]
+        plan = rules.evaluate_rules(msgs, cfg, "INBOX")
+        self.assertEqual([i["msg"]["uid"] for i in plan["pending_read"]], [1])
+        self.assertEqual(plan["pending_read"][0]["target_folder"], "Insurance")
+        self.assertEqual([i["msg"]["uid"] for i in plan["folder_moves"]["Insurance"]], [2])
+        self.assertEqual([i["msg"]["uid"] for i in plan["folder_moves"]["Claims"]], [3])
+        self.assertEqual([i["msg"]["uid"] for i in plan["trash_matches"]], [4])
+
+        # The global "only file after I've read it" switch behaves the same way
+        cfg["folder_rules"][0].pop("read_only")
+        cfg["settings"]["file_only_when_read"] = True
+        plan = rules.evaluate_rules(msgs, cfg, "INBOX")
+        self.assertEqual([i["msg"]["uid"] for i in plan["pending_read"]], [1, 3])
+        self.assertEqual([i["msg"]["uid"] for i in plan["trash_matches"]], [4])
+
+    def test_important_notices_survive_ui_trash(self) -> None:
+        cfg = {
+            "settings": {},
+            "folder_rules": [
+                {"name": "[Topic] Finance", "target_folder": "Finance", "root_domains": ["broker.example"], "read_only": True}
+            ],
+            "trash_rules": [
+                {"name": "UI Trash: Selected Senders", "sender_emails": ["no@broker.example", "no@dev.example"]}
+            ],
+        }
+        msgs = [
+            self._msg(1, "no@broker.example", "Your monthly statement is ready", unread=0),
+            self._msg(2, "no@broker.example", "Your monthly statement is ready"),
+            self._msg(3, "no@broker.example", "Earn 4% with Gold", unread=0),
+            self._msg(4, "no@dev.example", "A new SSH key was added to your account"),
+            self._msg(5, "no@dev.example", "Your weekly digest"),
+        ]
+        plan = rules.evaluate_rules(msgs, cfg, "INBOX")
+        self.assertEqual([i["msg"]["uid"] for i in plan["folder_moves"]["Finance"]], [1])
+        self.assertEqual([i["msg"]["uid"] for i in plan["pending_read"]], [2])
+        self.assertEqual([i["msg"]["uid"] for i in plan["trash_matches"]], [3, 5])
+        cfg["settings"]["protect_important_notices"] = False
+        self.assertEqual(rules.evaluate_rules(msgs, cfg, "INBOX")["total_trash_moves"], 5)
+
+    def test_narrowed_starter_trash_rules_and_upgrade_of_stored_copies(self) -> None:
+        cfg = {"settings": {}, "folder_rules": [], "trash_rules": rules.UNIVERSAL_STARTER_TRASH_RULES}
+
+        def trashed(subject: str) -> bool:
+            plan = rules.evaluate_rules([self._msg(1, "x@y.example", subject, unread=0)], cfg, "INBOX")
+            return plan["total_trash_moves"] == 1
+
+        for subj in (
+            "Your door code is 4821",
+            "Your pickup code: 5512",
+            "Feedback on the drawings?",
+            "Please share your feedback on the drawings",
+            "Takes 5 minutes: forms before your visit",
+            "You asked for a change to your policy.",
+            "Your class action settlement payment is on its way",
+            "Your new backup codes",
+            "Boundary survey results attached",
+        ):
+            self.assertFalse(trashed(subj), subj)
+        for subj in (
+            "Your Chase code: 1234",
+            "We'd love your feedback",
+            "FedEx Values Your Feedback",
+            "Customer satisfaction survey",
+            "We're updating our Privacy Policy",
+            "Updates to our Terms of Service",
+            "Notice of class action",
+        ):
+            self.assertTrue(trashed(subj), subj)
+
+        name = "Surveys, Feedback & Review Requests"
+        current = next(r for r in rules.UNIVERSAL_STARTER_TRASH_RULES if r["name"] == name)
+        stored = {
+            "name": name,
+            "subject_regex": list(rules._SUPERSEDED_SUBJECT_REGEX[name]),
+            "subject_excludes": ["receipt", "my own exclude"],
+        }
+        edited = {**stored, "subject_regex": stored["subject_regex"][:3]}
+        scoped = {**stored, "sender_domains": ["only.example"]}
+        up, kept, kept2 = rules.upgrade_shipped_trash_rules([stored, edited, scoped])
+        self.assertEqual(up["subject_regex"], current["subject_regex"])
+        self.assertIn("my own exclude", up["subject_excludes"])
+        self.assertIn("land survey", up["subject_excludes"])
+        self.assertEqual(kept, edited)
+        self.assertEqual(kept2, scoped)
+
     def test_generate_reports_and_xss_escaping(self) -> None:
         rows = [
             self._make_msg(
@@ -1572,7 +1686,9 @@ class TestWebUiServer(unittest.TestCase):
         self.assertEqual([x["msg"]["uid"] for x in plan_inbox["folder_moves"]["Saved/People"]], [8])
         # UID 9 (unread human message with 'feedback') must be protected, NOT trashed!
         self.assertEqual(plan_inbox["total_trash_moves"], 0)
-        self.assertEqual([x["msg"]["uid"] for x in plan_inbox["protected_vip"]], [9])
+        # An unread human message that will be filed once read waits before trash rules are even consulted
+        self.assertEqual(plan_inbox["protected_vip"], [])
+        self.assertIn(9, [x["msg"]["uid"] for x in plan_inbox["pending_read"]])
 
         # Archive re-sort mode (ignore_read_only=True on Online Saved) moves unread UID 2 & 9 too!
         plan_archive = rules.evaluate_rules(
@@ -2705,7 +2821,7 @@ class TestWebUiServer(unittest.TestCase):
                 "sender_domain": "robinhood.com",
                 "root_domain": "robinhood.com",
                 "to_raw": "user@icloud.com",
-                "subject": "Monthly statement is ready",
+                "subject": "Robinhood Gold: earn more on uninvested cash",
                 "date_raw": "",
                 "date_utc": "2026-12-16T11:00:00+00:00",
                 "internal_date": "",

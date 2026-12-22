@@ -50,6 +50,31 @@ EXPIRED_OTP_TRASH_RULE: dict[str, Any] = {
         "secure file",
         "qr code",
         "free ",
+        "door code",
+        "gate code",
+        "garage code",
+        "entry code",
+        "building code",
+        "room code",
+        "cabin code",
+        "lockbox code",
+        "locker code",
+        "keypad code",
+        "alarm code",
+        "wifi code",
+        "wi-fi code",
+        "pickup code",
+        "pick-up code",
+        "delivery code",
+        "booking code",
+        "reservation code",
+        "check-in code",
+        "rental code",
+        "redemption code",
+        "gift code",
+        "gift card code",
+        "claim code",
+        "zip code",
     ],
     "older_than_hours": 1,
     "older_than_days": None,
@@ -179,6 +204,14 @@ UNIVERSAL_STARTER_FOLDER_RULES: list[dict[str, Any]] = [
     }
 ]
 
+# Site-wide legal notices ("We're updating our Privacy Policy"), never a change to the user's own
+# insurance policy, lease, or service agreement.
+_POLICY_UPDATE_PATTERNS = (
+    r"\b(?:updat\w*|changes?)\b.{0,40}\b(?:privacy|cookie\s+policy|terms\s+(?:of|and|&)|(?:user|subscriber|member)\s+(?:agreement|terms)|our\s+(?:terms|policy|policies|agreement))",
+    r"\bupdates?\s+to\s+[\w’'.&-]+\s+policies\b",
+    r"\b(?:privacy\s+(?:policy|notice)|terms\s+(?:of\s+\w+|(?:and|&)\s+conditions)|user\s+agreement)\b.{0,30}\bupdat\w*",
+)
+
 UNIVERSAL_STARTER_TRASH_RULES: list[dict[str, Any]] = [
     EXPIRED_OTP_TRASH_RULE,
     {
@@ -227,7 +260,11 @@ UNIVERSAL_STARTER_TRASH_RULES: list[dict[str, Any]] = [
     {
         "name": "Recovery & Backup Codes (Read Only)",
         "read_only": True,
-        "subject_regex": [r"\b(?:recovery|backup)\s+codes?\b"],
+        # Only "a code was used/viewed" notices; mail that may contain the codes themselves is kept.
+        "subject_regex": [
+            r"\b(?:recovery|backup)\s+codes?\b.{0,40}\b(?:used|viewed|downloaded|changed|updated)\b",
+            r"^\d{4,10}\s+is\s+your\b.{0,40}\brecovery\s+code\b",
+        ],
     },
     {
         "name": "Expired Flight Check-In & Pre-Flight Reminders (> 7 days)",
@@ -254,17 +291,19 @@ UNIVERSAL_STARTER_TRASH_RULES: list[dict[str, Any]] = [
         "name": "Surveys, Feedback & Review Requests",
         "subject_regex": [
             r"\b(survey|questionnaire)\b",
-            r"\bfeedback\b",
+            r"\b(?:would\s+(?:like|love)|we\s+(?:want|welcome|need|love|value|appreciate)|we.d\s+(?:love|like|appreciate|value)|wants|values|appreciates|provide|share|leave|give\s+us|send\s+us|submit)\s+(?:us\s+)?(?:your\s+|some\s+)?(?:quick\s+|honest\s+)?feedback\b(?!\s+on\s+(?:the|my|our|this|these|that)\b)",
+            r"\b(?:customer|guest|patient|visit|purchase|product|service|order|delivery|stay)\s+feedback\b",
+            r"\byour\s+feedback\s+(?:matters|counts|helps|is\s+(?:important|valuable|requested))\b",
+            r"\bfeedback\s+(?:request|requested|survey)\b",
             r"\bhow\s+(was|did\s+we\s+do|likely\s+are\s+you\s+to\s+recommend|would\s+you\s+rate)\b",
             r"\b(rate|review)\s+(?:your\s+(?:recent\s+)?(?:purchase|experience|stay|visit|service|delivery|product)|us|our\s+service)\b",
-            r"\b(we\s+value|we.d\s+appreciate|share)\s+your\s+(opinion|feedback|thoughts)\b",
+            r"\b(we\s+value|we.d\s+appreciate|share)\s+your\s+(opinion|thoughts)\b",
             r"\b(would\s+like|values?)\s+your\s+opinion\b",
             r"\byour\s+(voice|opinion)\s+matters\b",
             r"\bwhat\s+did\s+you\s+think\b",
             r"\blove\s+to\s+hear\s+how\s+it\s+went\b",
             r"\bare\s+you\s+enjoying\s+your\b",
             r"\btell\s+us\s+about\s+your\b",
-            r"\btakes?\s+\d+\s+minutes?\b",
             r"\bwould\s+like\s+to\s+hear\s+from\s+you\b",
         ],
         "subject_excludes": [
@@ -277,13 +316,16 @@ UNIVERSAL_STARTER_TRASH_RULES: list[dict[str, Any]] = [
             "incident",
             "case #",
             "service request",
+            "land survey",
+            "property survey",
+            "boundary survey",
+            "site survey",
         ],
     },
     {
         "name": "Privacy Policy & Terms Updates",
         "subject_regex": [
-            r"\b(updat\w*|changes?\s+to|change\s+to|review)\b.{0,50}\b(privacy|terms|agreement|policies|policy)\b",
-            r"\b(privacy|terms|policy|policies|agreement)\b.{0,30}\bupdat\w*",
+            *_POLICY_UPDATE_PATTERNS,
         ],
         "subject_excludes": [
             "password",
@@ -296,8 +338,18 @@ UNIVERSAL_STARTER_TRASH_RULES: list[dict[str, Any]] = [
         "name": "Class-Action Settlement Notices",
         "subject_regex": [
             r"\bclass\s+action\b",
-            r"\blitigation\b",
             r"\bmedical\s+monitoring\s+program\b",
+        ],
+        "subject_excludes": [
+            "payment",
+            "paid",
+            "your claim",
+            "claim number",
+            "claim deadline",
+            "deadline",
+            "approved",
+            "distribution",
+            "settlement check",
         ],
     },
     {
@@ -309,6 +361,101 @@ UNIVERSAL_STARTER_TRASH_RULES: list[dict[str, Any]] = [
         ],
     },
 ]
+
+# v1.0-v1.4.1 text of shipped trash rules that were later narrowed. load_rules() swaps a stored copy for
+# the current one only while it is still the shipped text (extra user excludes are allowed and kept).
+_OLD_POLICY_PATTERNS = [
+    r"\b(updat\w*|changes?\s+to|change\s+to|review)\b.{0,50}\b(privacy|terms|agreement|policies|policy)\b",
+    r"\b(privacy|terms|policy|policies|agreement)\b.{0,30}\bupdat\w*",
+]
+_SUPERSEDED_SUBJECT_REGEX: dict[str, list[str]] = {
+    "Recovery & Backup Codes (Read Only)": [r"\b(?:recovery|backup)\s+codes?\b"],
+    "Surveys, Feedback & Review Requests": [
+        r"\b(survey|questionnaire)\b",
+        r"\bfeedback\b",
+        r"\bhow\s+(was|did\s+we\s+do|likely\s+are\s+you\s+to\s+recommend|would\s+you\s+rate)\b",
+        r"\b(rate|review)\s+(?:your\s+(?:recent\s+)?(?:purchase|experience|stay|visit|service|delivery|product)|us|our\s+service)\b",
+        r"\b(we\s+value|we.d\s+appreciate|share)\s+your\s+(opinion|feedback|thoughts)\b",
+        r"\b(would\s+like|values?)\s+your\s+opinion\b",
+        r"\byour\s+(voice|opinion)\s+matters\b",
+        r"\bwhat\s+did\s+you\s+think\b",
+        r"\blove\s+to\s+hear\s+how\s+it\s+went\b",
+        r"\bare\s+you\s+enjoying\s+your\b",
+        r"\btell\s+us\s+about\s+your\b",
+        r"\btakes?\s+\d+\s+minutes?\b",
+        r"\bwould\s+like\s+to\s+hear\s+from\s+you\b",
+    ],
+    "Privacy Policy & Terms Updates": _OLD_POLICY_PATTERNS,
+    "Class-Action Settlement Notices": [
+        r"\bclass\s+action\b",
+        r"\blitigation\b",
+        r"\bmedical\s+monitoring\s+program\b",
+    ],
+    # Patterns unchanged; only the excludes grew.
+    EXPIRED_OTP_RULE_NAME: list(EXPIRED_OTP_TRASH_RULE["subject_regex"]),
+}
+
+
+def upgrade_shipped_trash_rules(trash_rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace untouched copies of superseded shipped trash rules; customised rules are left alone."""
+    import copy
+
+    current = {r["name"]: r for r in UNIVERSAL_STARTER_TRASH_RULES}
+
+    def _other_fields(rule: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: v
+            for k, v in rule.items()
+            if k not in {"subject_regex", "subject_excludes"} and v not in (None, False, "", [])
+        }
+
+    out: list[dict[str, Any]] = []
+    for rule in trash_rules:
+        name = str(rule.get("name") or "") if isinstance(rule, dict) else ""
+        old_regex = _SUPERSEDED_SUBJECT_REGEX.get(name)
+        shipped = current.get(name)
+        if (
+            old_regex is None
+            or shipped is None
+            or list(rule.get("subject_regex") or []) != old_regex
+            or _other_fields(rule) != _other_fields(shipped)
+        ):
+            out.append(rule)
+            continue
+        upgraded = copy.deepcopy(shipped)
+        excludes = list(upgraded.get("subject_excludes") or [])
+        excludes += [x for x in (rule.get("subject_excludes") or []) if x not in excludes]
+        if excludes:
+            upgraded["subject_excludes"] = excludes
+        out.append(upgraded)
+    return out
+
+
+# Mail that must be read even when the user has chosen to trash its sender: a "trash this sender"
+# click is about promotions, not about account security, statements, or money that is due.
+_IMPORTANT_NOTICE_RE = re.compile(
+    r"\b(?:monthly|quarterly|annual|account|billing|bank|card|brokerage|e-?)\s*statements?\b"
+    r"|\bstatements?\s+(?:is|are|for|from|ready|available)\b"
+    r"|\b(?:1099|1098|w-?2|k-1)\b|\btax\s+(?:forms?|documents?|statements?)\b"
+    r"|\bnew\s+(?:ssh|gpg|api|deploy|security|passkey|public)\s*-?\s*(?:key|token)?\b.{0,30}\b(?:added|created|registered)\b"
+    r"|\b(?:ssh|gpg|api|deploy)\s+key\b.{0,30}\b(?:added|created|registered)\b"
+    r"|\bnew\s+(?:trusted\s+)?(?:device|login|log-?in|sign-?in)\b"
+    r"|^security\s+(?:alert|notice)\b"
+    r"|\b(?:suspicious|unusual|unrecognized|unauthorized)\s+(?:activity|sign-?in|log-?in|charge|transaction|access)\b"
+    r"|\bdata\s+(?:breach|security\s+incident)\b"
+    r"|\b(?:password|email\s+address|phone\s+number)\s+(?:was|has\s+been)\s+(?:changed|updated|reset)\b"
+    r"|\baccount\b.{0,30}\b(?:deletion|deleted|closure|closed|deactivat\w+|suspended|locked)\b"
+    r"|\bpayment\s+(?:is\s+|was\s+|has\s+)?(?:due|failed|declined|overdue|past\s+due|reminder)\b"
+    r"|\bpast\s+due\b|\bfinal\s+notice\b"
+    r"|\b(?:policy|coverage|registration|certificate)\b.{0,30}\b(?:expir\w+|cancell?\w*|laps\w+)\b",
+    re.IGNORECASE,
+)
+
+
+def is_important_notice(msg: dict[str, Any]) -> bool:
+    """Return True for statements, tax forms, security notices, and payment/coverage deadlines."""
+    return bool(_IMPORTANT_NOTICE_RE.search(str(msg.get("subject") or "")))
+
 
 UNIVERSAL_TOPIC_SPECS: list[dict[str, Any]] = [
     {
@@ -1078,6 +1225,7 @@ DEFAULT_RULES_TEMPLATE: dict[str, Any] = {
         "protect_unread_recent_days": 14,
         "file_only_when_read": False,
         "protect_sent_contacts": True,
+        "protect_important_notices": True,
     },
     "vip_allowlist": {
         "emails": [],
@@ -1168,6 +1316,7 @@ def load_rules(path: Path) -> dict[str, Any]:
             ),
             "file_only_when_read": bool(settings.get("file_only_when_read", False)),
             "protect_sent_contacts": bool(settings.get("protect_sent_contacts", True)),
+            "protect_important_notices": bool(settings.get("protect_important_notices", True)),
         },
         "vip_allowlist": {
             "emails": [str(x).strip().lower() for x in (vip.get("emails") or []) if str(x).strip()],
@@ -1177,7 +1326,7 @@ def load_rules(path: Path) -> dict[str, Any]:
             ],
         },
         "folder_rules": list(folder_rules),
-        "trash_rules": list(trash_rules),
+        "trash_rules": upgrade_shipped_trash_rules(list(trash_rules)),
         "unsubscribe_approved": {
             "sender_emails": [
                 str(x).strip().lower()
@@ -1483,6 +1632,7 @@ def evaluate_rules(
     protect_unread_recent_days = int(settings.get("protect_unread_recent_days", 0) or 0)
     file_only_when_read = False if ignore_read_only else bool(settings.get("file_only_when_read", False))
     protect_sent_contacts = bool(settings.get("protect_sent_contacts", True))
+    protect_important = bool(settings.get("protect_important_notices", True))
     vip_allowlist = rules.get("vip_allowlist") or {}
 
     folder_rules = rules.get("folder_rules") or []
@@ -1501,6 +1651,12 @@ def evaluate_rules(
     protected_vip: list[dict[str, Any]] = []
     protected_flagged: list[dict[str, Any]] = []
     protected_recent_unread: list[dict[str, Any]] = []
+    pending_read: list[dict[str, Any]] = []
+
+    def _is_sender_only_ui_trash(rule: dict[str, Any]) -> bool:
+        return str(rule.get("name") or "").startswith("UI Trash:") and not any(
+            rule.get(k) for k in ("subject_contains", "subject_regex")
+        )
 
     def _record_rule_hit(
         kind: str, rule_name: str, target_folder: str, msg: dict[str, Any]
@@ -1532,18 +1688,31 @@ def evaluate_rules(
         is_flagged_msg = int(msg.get("is_flagged") or 0) == 1
 
         matched_folder_rule = None
+        waiting_folder_rule = None
         msg_em_low = str(msg.get("sender_email") or "").lower()
+        keep_from_ui_trash = protect_important and is_important_notice(msg)
+        ui_trashed_sender = msg_em_low in explicit_ui_trash_emails and not keep_from_ui_trash
         if not (protect_flagged and not ignore_read_only and is_flagged_msg):
             for idx, rule in enumerate(folder_rules):
                 r_name = str(rule.get("name") or f"folder_rule_{idx + 1}")
                 # Explicit per-sender UI Trash choices take precedence over generic domain-wide [Topic] rules
-                if msg_em_low in explicit_ui_trash_emails and r_name.startswith("[Topic] "):
-                    continue
-                if file_only_when_read and is_unread and not bool(rule.get("unread_only", False)):
+                if ui_trashed_sender and r_name.startswith("[Topic] "):
                     continue
                 target_folder = str(rule.get("target_folder") or "").strip()
                 norm_target = target_folder.strip().lower().replace(".", "/")
                 if not target_folder or norm_target == norm_source:
+                    continue
+                # Rules that only file mail once it is read: remember the match so the message waits in
+                # place instead of falling through to trash_rules. Later rules may still move it now.
+                waits_for_read = is_unread and not ignore_read_only and (
+                    bool(rule.get("read_only", False))
+                    or (file_only_when_read and not bool(rule.get("unread_only", False)))
+                )
+                if waits_for_read:
+                    if waiting_folder_rule is None and _rule_matches_message(
+                        msg, rule, now_utc, sent_contacts=sent_set, ignore_read_only=True
+                    ):
+                        waiting_folder_rule = (r_name, target_folder)
                     continue
                 if _rule_matches_message(
                     msg,
@@ -1565,8 +1734,20 @@ def evaluate_rules(
             _record_rule_hit("move", rule_name, target_folder, msg)
             continue
 
+        if waiting_folder_rule is not None:
+            pending_read.append(
+                {
+                    "msg": msg,
+                    "rule_name": waiting_folder_rule[0],
+                    "target_folder": waiting_folder_rule[1],
+                }
+            )
+            continue
+
         matched_trash_rule = None
         for idx, rule in enumerate(trash_rules):
+            if keep_from_ui_trash and _is_sender_only_ui_trash(rule):
+                continue
             if _rule_matches_message(
                 msg,
                 rule,
@@ -1584,7 +1765,7 @@ def evaluate_rules(
         is_protected_human = (
             protect_sent_contacts
             and msg_em in sent_set
-            and msg_em not in explicit_ui_trash_emails
+            and not ui_trashed_sender
             and not is_bulk_or_automated_message(msg)
         )
         if is_vip_message(msg, vip_allowlist) or is_protected_human:
@@ -1617,6 +1798,7 @@ def evaluate_rules(
         "protected_vip": protected_vip,
         "protected_flagged": protected_flagged,
         "protected_recent_unread": protected_recent_unread,
+        "pending_read": pending_read,
         "rule_summaries": list(rule_summaries.values()),
     }
 

@@ -501,6 +501,9 @@ def _print_apply_plan(plan: dict[str, Any], trash_label: str) -> None:
         f"{len(plan['protected_flagged']):,} flagged, "
         f"{len(plan['protected_recent_unread']):,} recent unread"
     )
+    waiting = plan.get("pending_read") or []
+    if waiting:
+        print(f"  - Waiting until read   : {len(waiting):,} unread message(s) match a filing rule and stay put")
 
     if plan["rule_summaries"]:
         print("\nMatched Rules:")
@@ -1365,7 +1368,7 @@ def cmd_peek(args: argparse.Namespace) -> int:
                 for items in (plan.get("folder_moves") or {}).values():
                     for it in items:
                         matched_uids.add(int(it["msg"]["uid"]))
-                for it in plan.get("trash_matches") or []:
+                for it in (plan.get("trash_matches") or []) + (plan.get("pending_read") or []):
                     matched_uids.add(int(it["msg"]["uid"]))
             cap = min(25, max(1, int(args.unmatched_limit)))
             ordered = sorted(

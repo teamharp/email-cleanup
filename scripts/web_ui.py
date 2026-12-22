@@ -429,7 +429,7 @@ def _sanitize_rule_settings(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     out: dict[str, Any] = {}
-    for bkey in ("protect_flagged", "file_only_when_read", "protect_sent_contacts"):
+    for bkey in ("protect_flagged", "file_only_when_read", "protect_sent_contacts", "protect_important_notices"):
         if bkey in raw:
             out[bkey] = bool(raw[bkey])
     if "protect_unread_recent_days" in raw:
@@ -1879,6 +1879,10 @@ def _build_html_page(session_token: str) -> str:
             <input id="setProtectSentChk" type="checkbox" checked>
             <span><strong>Auto-protect real people I've emailed</strong> (<span id="sentContactsBadge">0</span> contacts discovered from Sent folder)</span>
           </label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.9rem;">
+            <input id="setProtectNoticesChk" type="checkbox" checked>
+            <span><strong>Keep statements, security notices &amp; payment deadlines</strong> even from senders I chose to trash</span>
+          </label>
         </div>
         <div id="prefsFeedback" class="help" style="margin-bottom:10px;"></div>
         <button id="savePrefsBtn" class="btn btn-primary" type="button">Save Theme &amp; Safety Preferences</button>
@@ -2342,6 +2346,9 @@ const TOPIC_SPECS = {topics_js};
     if (roChk) roChk.checked = roVal;
     if (roChk2) roChk2.checked = roVal;
 
+    const noticeChk = document.getElementById("setProtectNoticesChk");
+    if (noticeChk) noticeChk.checked = !(rules && rules.settings && rules.settings.protect_important_notices === false);
+
     const sentProtChk = document.getElementById("setProtectSentChk");
     if (sentProtChk) {{
       sentProtChk.checked = rules && rules.settings && rules.settings.protect_sent_contacts !== undefined
@@ -2459,12 +2466,14 @@ const TOPIC_SPECS = {topics_js};
     const flagChk = document.getElementById("protectFlaggedChk");
     const roChk = document.getElementById("fileOnlyReadChk");
     const sentProtChk = document.getElementById("setProtectSentChk");
+    const noticeChk = document.getElementById("setProtectNoticesChk");
     return {{
       settings: {{
         protect_flagged: flagChk ? Boolean(flagChk.checked) : (base.settings ? Boolean(base.settings.protect_flagged) : true),
         protect_unread_recent_days: protectDays,
         file_only_when_read: roChk ? Boolean(roChk.checked) : Boolean(base.settings && base.settings.file_only_when_read),
         protect_sent_contacts: sentProtChk ? Boolean(sentProtChk.checked) : (base.settings && base.settings.protect_sent_contacts !== undefined ? Boolean(base.settings.protect_sent_contacts) : true),
+        protect_important_notices: noticeChk ? Boolean(noticeChk.checked) : !(base.settings && base.settings.protect_important_notices === false),
       }},
       vip_allowlist: {{
         emails: Array.from(vipEmails),
@@ -4222,6 +4231,7 @@ const TOPIC_SPECS = {topics_js};
           file_only_when_read: document.getElementById("setFileOnlyReadChk").checked,
           protect_flagged: document.getElementById("setProtectFlaggedChk").checked,
           protect_sent_contacts: document.getElementById("setProtectSentChk").checked,
+          protect_important_notices: document.getElementById("setProtectNoticesChk").checked,
         }},
       }});
       fb.textContent = "Theme & safety preferences saved!";
