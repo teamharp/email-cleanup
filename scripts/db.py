@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS messages (
     has_attachments INTEGER DEFAULT 0,
     attachment_names TEXT DEFAULT '[]',
     attachment_exts TEXT DEFAULT '[]',
+    sender_auth TEXT DEFAULT '',
     PRIMARY KEY (folder, uid)
 );
 
@@ -110,6 +111,59 @@ CREATE TABLE IF NOT EXISTS sent_contacts (
     sent_count INTEGER DEFAULT 1,
     last_sent_utc TEXT DEFAULT ''
 );
+
+-- What the optional AI second opinion would have done, next to what the rules decided (never acted on)
+CREATE TABLE IF NOT EXISTS ai_shadow (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder TEXT NOT NULL,
+    uidvalidity INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    message_id TEXT DEFAULT '',
+    sender_name TEXT DEFAULT '',
+    sender_email TEXT DEFAULT '',
+    subject TEXT DEFAULT '',
+    date_utc TEXT DEFAULT '',
+    is_unread INTEGER DEFAULT 0,
+    evidence TEXT DEFAULT '{}',
+    rule_action TEXT NOT NULL,
+    rule_folder TEXT DEFAULT '',
+    rule_name TEXT DEFAULT '',
+    why TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT DEFAULT '',
+    ai_action TEXT DEFAULT '',
+    ai_folder TEXT DEFAULT '',
+    ai_reason TEXT DEFAULT '',
+    outcome TEXT DEFAULT '',
+    prompt_version TEXT DEFAULT '',
+    used_text INTEGER DEFAULT 0,
+    run_id TEXT DEFAULT '',
+    queued_at TEXT DEFAULT '',
+    judged_at TEXT DEFAULT '',
+    feedback TEXT DEFAULT '',
+    feedback_at TEXT DEFAULT '',
+    UNIQUE (folder, uidvalidity, uid, provider, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_shadow_status ON ai_shadow (status, provider, model);
+
+CREATE TABLE IF NOT EXISTS ai_shadow_runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT,
+    finished_at TEXT DEFAULT '',
+    source TEXT DEFAULT '',
+    provider TEXT,
+    model TEXT,
+    total INTEGER DEFAULT 0,
+    done INTEGER DEFAULT 0,
+    errors INTEGER DEFAULT 0,
+    status TEXT,
+    message TEXT DEFAULT '',
+    stop_requested INTEGER DEFAULT 0
+);
 """
 
 
@@ -155,6 +209,8 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             conn.execute("ALTER TABLE messages ADD COLUMN attachment_names TEXT DEFAULT '[]'")
         if "attachment_exts" not in msg_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN attachment_exts TEXT DEFAULT '[]'")
+        if "sender_auth" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN sender_auth TEXT DEFAULT ''")
     conn.commit()
     return conn
 
@@ -211,6 +267,8 @@ def reset_account_cache(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM messages")
     conn.execute("DELETE FROM folders")
     conn.execute("DELETE FROM sent_contacts")
+    conn.execute("DELETE FROM ai_shadow")
+    conn.execute("DELETE FROM ai_shadow_runs")
     conn.commit()
 
 
@@ -278,6 +336,7 @@ def upsert_messages(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> Non
             **r,
             "reply_to": str(r.get("reply_to") or ""),
             "auto_submitted": str(r.get("auto_submitted") or ""),
+            "sender_auth": str(r.get("sender_auth") or ""),
             "has_attachments": int(r.get("has_attachments") or 0),
             "attachment_names": (
                 r.get("attachment_names")
@@ -300,14 +359,14 @@ def upsert_messages(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> Non
             internal_date, size_bytes, flags, is_unread, is_flagged,
             list_unsubscribe_raw, unsub_http_urls, unsub_mailto_urls,
             one_click, list_id, precedence, reply_to, auto_submitted,
-            has_attachments, attachment_names, attachment_exts
+            has_attachments, attachment_names, attachment_exts, sender_auth
         ) VALUES (
             :folder, :uid, :message_id, :from_raw, :sender_name, :sender_email,
             :sender_domain, :root_domain, :to_raw, :subject, :date_raw, :date_utc,
             :internal_date, :size_bytes, :flags, :is_unread, :is_flagged,
             :list_unsubscribe_raw, :unsub_http_urls, :unsub_mailto_urls,
             :one_click, :list_id, :precedence, :reply_to, :auto_submitted,
-            :has_attachments, :attachment_names, :attachment_exts
+            :has_attachments, :attachment_names, :attachment_exts, :sender_auth
         )
         ON CONFLICT(folder, uid) DO UPDATE SET
             message_id = excluded.message_id,
@@ -335,7 +394,8 @@ def upsert_messages(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> Non
             auto_submitted = excluded.auto_submitted,
             has_attachments = excluded.has_attachments,
             attachment_names = excluded.attachment_names,
-            attachment_exts = excluded.attachment_exts
+            attachment_exts = excluded.attachment_exts,
+            sender_auth = excluded.sender_auth
         """,
         normalized,
     )

@@ -19,6 +19,8 @@ Built around strict read-first safety: header scanning never marks unread emails
   - Reads attachment filenames/extensions during `sync` (never marks mail read) so rules can filter on `has_attachments` / `attachment_extensions` (e.g., `.pdf`, `.zip`), plus an `export-attachments` CLI command to save matching files locally with SHA-256 deduplication.
 - **AI Custom-Rule Assistant (`assist` & Web UI):**
   - Generates privacy-safe context snapshots from cached headers and attachment metadata (no bodies or credentials) for Gemini or Antigravity (`agy`), previews every proposed `Custom:` rule against your cache before saving, and optionally calls Gemini directly using a key stored in macOS Keychain.
+- **AI Second Opinion in Shadow Mode (`ai-shadow` & Web UI, off by default):**
+  - Asks an AI app already on your Mac, signed in with your own subscription, what it would do with mail your rules trash or do not cover, and shows the answers next to your rules' decisions. It never moves mail. Supports Claude Code (`claude`, default model `haiku`) and Antigravity (`agy`, default model `gemini-helium-low`); pick the app and model in Settings.
 - **Post-INBOX Multi-Folder Sweep (`sweep` & Web UI):**
   - Sweeps non-system, non-`INBOX`, non-`Saved/*` folders into your `Saved/` hierarchy using your rules plus per-folder `legacy_folder_map` fallbacks (`keep` leaves folders untouched), grouped under one `run_id` for 1-click Undo.
 - **Multi-Account Switcher:** Manage multiple IMAP accounts (`iCloud`, `Gmail`, `Yahoo`, `Fastmail`, etc.) with isolated caches and rules from the top-right account selector.
@@ -98,6 +100,10 @@ python3 email_cleanup.py assist --import-proposal proposal.json --execute
 # 11. Preview or execute a multi-folder sweep into Saved/*
 python3 email_cleanup.py sweep --offline-only --fallback-to-saved
 python3 email_cleanup.py sweep --fallback-to-saved --execute
+
+# 12. Run the AI second opinion (turn it on in Settings first), or just print its totals
+python3 email_cleanup.py ai-shadow --limit 50
+python3 email_cleanup.py ai-shadow --status
 ```
 
 See [docs/rules-schema.md](./docs/rules-schema.md) for the full `rules.json` matching schema and [SETUP_NEW_MAC.md](./SETUP_NEW_MAC.md) for setting up a fresh Mac.
@@ -106,19 +112,25 @@ See [docs/rules-schema.md](./docs/rules-schema.md) for the full `rules.json` mat
 
 ## Local Data & Privacy
 
-All personal configuration, cached headers, and rules remain strictly on your machine in `~/.local/share/icloud-mail-cleanup/` (override anytime via `--data-dir` or `ICLOUD_CLEANUP_DIR`), never inside the git repository:
+Personal configuration, cached headers, and rules are stored on your machine in `~/.local/share/icloud-mail-cleanup/` (override anytime via `--data-dir` or `ICLOUD_CLEANUP_DIR`), never inside the git repository:
 
 - **macOS Keychain (`icloud-mail-cleanup`):** App-Specific / IMAP passwords
 - `config.json` & `profiles.json` (`0600`): Account connection settings, theme, and `Saved/` topic preferences
 - `mail_cache.db`: Local SQLite header cache, `sent_contacts`, `action_log`, `unsubscribe_log`, and `calendar_invite_log`
 - `rules.json` (`0600`): Folder, Trash, VIP, and approved 1-click unsubscribe rules
 
+### What the AI second opinion sends
+
+Nothing, until you turn it on for an account. Then, for the mail it checks, your chosen AI app sends its provider the sender, subject, date, read state, attachment types, and a few header facts (DMARC result, whether you have written to the sender, whether it is bulk mail), plus the names of the folders your rules use. The first 400 characters of each message are sent only if you also turn that on, and are not stored by this app. VIP and flagged mail is never sent.
+
+Email can contain text written to trick an AI. The model can only answer with one of four actions and a folder your rules already use, and the answer is only recorded. Claude Code runs with all tools off. Antigravity has no such switch, so each call denies command, file, web-page, and MCP access; its built-in web search cannot be denied, so a call that uses any tool is stopped and its answer discarded. Antigravity also keeps its own local history of these conversations.
+
 ---
 
 ## Running Tests
 
 ```zsh
-python3 -m unittest discover -s scripts -p "test_toolkit.py" -v
+python3 -m unittest discover -s scripts -p "test_*.py" -v
 ```
 
 ---

@@ -24,6 +24,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from ai_triage import (
+    ProviderError,
+    clear_results,
+    describe_providers,
+    is_running,
+    queue_before_cleanup,
+    request_stop,
+    resolve_ai_settings,
+    run_shadow,
+    set_feedback,
+    shadow_report,
+    test_provider,
+)
 from app_shortcut import install_macos_app
 from ai_assist import (
     apply_rule_proposal,
@@ -171,7 +184,10 @@ class JobManager:
 
     def has_running_jobs(self) -> bool:
         with self._lock:
-            return any(j.get("status") == "running" for j in self._jobs.values())
+            # Shadow runs take minutes, keep their own paths, and never touch the mailbox
+            return any(
+                j.get("status") == "running" and j.get("kind") != "shadow" for j in self._jobs.values()
+            )
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1326,6 +1342,7 @@ def _build_html_page(session_token: str) -> str:
       <button class="tab-btn" data-tab="invites" type="button">3. Calendar Invites</button>
       <button class="tab-btn" data-tab="schedule" type="button">4. Auto-Schedule</button>
       <button class="tab-btn" data-tab="history" type="button">5. History &amp; Undo (<span id="tabHistoryCount">0</span>)</button>
+      <button class="tab-btn" data-tab="shadow" type="button">AI Shadow Mode</button>
       <button class="tab-btn" data-tab="settings" type="button">Settings</button>
     </nav>
 
@@ -1738,6 +1755,44 @@ def _build_html_page(session_token: str) -> str:
       <div id="historyList"><p class="muted">No cleanup runs logged yet.</p></div>
     </section>
 
+    <!-- TAB: AI SHADOW MODE -->
+    <section id="tab-shadow" class="hidden">
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
+          <div>
+            <h2>AI Shadow Mode</h2>
+            <div class="subtitle">What the AI would do, next to what your rules decided. Nothing on this page moves mail.</div>
+          </div>
+          <div class="row-gap">
+            <select id="shadowModelSel" class="btn hidden" aria-label="Results from model"></select>
+            <button id="shadowStopBtn" class="btn hidden" type="button">Stop</button>
+            <button id="shadowRunBtn" class="btn btn-primary" type="button">Check Mail Now</button>
+          </div>
+        </div>
+        <div id="shadowStatus" class="help" style="margin-top:10px;" role="status"></div>
+        <div id="shadowProgWrap" class="progress-wrap hidden">
+          <div class="progress-meta"><span id="shadowProgLabel"></span><span id="shadowProgPct">0%</span></div>
+          <div class="progress-bar"><div id="shadowProgFill" class="progress-fill" style="width:0%"></div></div>
+        </div>
+      </div>
+
+      <section class="kpis">
+        <div class="kpi"><div class="kpi-label">Emails Checked</div><div id="shadowKpiDone" class="kpi-val">0</div></div>
+        <div class="kpi"><div class="kpi-label">Waiting</div><div id="shadowKpiQueued" class="kpi-val">0</div></div>
+        <div class="kpi"><div class="kpi-label">Agrees With Rules</div><div id="shadowKpiAgree" class="kpi-val">&ndash;</div></div>
+        <div class="kpi"><div class="kpi-label">You Sided With AI</div><div id="shadowKpiRight" class="kpi-val">&ndash;</div></div>
+      </section>
+
+      <div class="card">
+        <div id="shadowOutcomes" class="row-gap" style="flex-wrap:wrap;margin-bottom:8px;"></div>
+        <div id="shadowExplain" class="help" style="margin-bottom:10px;"></div>
+        <div id="shadowList"></div>
+      </div>
+      <div class="row-gap" style="justify-content:flex-end;">
+        <button id="shadowClearBtn" class="btn btn-sm" type="button">Clear Shadow Results</button>
+      </div>
+    </section>
+
     <!-- TAB 6: SETTINGS -->
     <section id="tab-settings" class="hidden">
       <div class="card">
@@ -1925,6 +1980,45 @@ def _build_html_page(session_token: str) -> str:
           <button id="installShortcutBtn" class="btn btn-primary" type="button">Create Mail Cleanup.app Shortcut</button>
         </div>
         <div id="shortcutFeedback" class="help"></div>
+      </div>
+
+      <div class="card">
+        <h2>6. AI Second Opinion (Shadow Mode)</h2>
+        <p class="subtitle">Uses an AI app you already have on this Mac, signed in with your own subscription. It records what it would do with your mail and <strong>never moves anything</strong>. See results on the AI Shadow Mode tab.</p>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.9rem;margin-bottom:12px;">
+          <input id="aiEnabledChk" type="checkbox">
+          <span><strong>Turn on the AI second opinion</strong> for this account (runs after each scan, cleanup, and scheduled run)</span>
+        </label>
+        <div class="grid-2" style="max-width:820px;">
+          <div class="field" style="max-width:none;">
+            <label for="aiProviderSel">AI app</label>
+            <select id="aiProviderSel"></select>
+          </div>
+          <div class="field" style="max-width:none;">
+            <label for="aiModelSel">Model</label>
+            <select id="aiModelSel"></select>
+          </div>
+          <div class="field" style="max-width:none;">
+            <label for="aiMaxSel">Most emails to check per run</label>
+            <select id="aiMaxSel">
+              <option value="50">50</option>
+              <option value="200">200</option>
+              <option value="500">500</option>
+              <option value="1000">1,000</option>
+            </select>
+          </div>
+        </div>
+        <div id="aiProviderNote" class="help" style="margin-bottom:10px;"></div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.9rem;margin-bottom:10px;">
+          <input id="aiIncludeTextChk" type="checkbox">
+          <span><strong>Also send the first 400 characters of each message</strong> (off: only sender, subject, date, and header facts are sent)</span>
+        </label>
+        <p class="help" style="margin-bottom:12px;">These details go to the company behind the AI app you pick, under your own account there. VIP and flagged mail is never sent, and personal mail from people you write to is normally skipped.</p>
+        <div id="aiFeedback" class="help" style="margin-bottom:10px;"></div>
+        <div class="row-gap">
+          <button id="aiSaveBtn" class="btn btn-primary" type="button">Save AI Settings</button>
+          <button id="aiTestBtn" class="btn" type="button">Test With Made-Up Emails</button>
+        </div>
       </div>
     </section>
   </div>
@@ -4061,10 +4155,13 @@ const TOPIC_SPECS = {topics_js};
   function switchTab(name) {{
     activeTab = name;
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    ["cleanup", "rules", "invites", "schedule", "history", "settings"].forEach((t) => {{
+    ["cleanup", "rules", "invites", "schedule", "history", "shadow", "settings"].forEach((t) => {{
       document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
     }});
     document.getElementById("cleanupBar").classList.toggle("hidden", !(state && state.configured && name === "cleanup"));
+    if (name === "shadow") refreshShadow();
+    else clearTimeout(shadowTimer);
+    if (name === "settings") renderAiSettings();
   }}
 
   async function pollJob(jobId, boxEl, logsEl, fillEl = null, labelEl = null, pctEl = null) {{
@@ -5492,6 +5589,239 @@ const TOPIC_SPECS = {topics_js};
     }});
   }}
 
+  // ---- AI shadow mode ----
+  const SHADOW_OUTCOMES = {{
+    rescue: ["Rules trash, AI keeps", "Your rules would trash these. The AI would keep or file them. Mistakes here cost you real mail, so review these first."],
+    catch: ["AI would remove", "No rule removes these. The AI thinks they are junk or disposable."],
+    sort: ["Filed differently", "Neither would trash these, but they disagree on where the mail belongs."],
+    agree: ["Agree", "Your rules and the AI came to the same answer."],
+    error: ["Failed", "The AI gave no usable answer after three tries. These are tried again on the next run."],
+  }};
+  let shadowOutcome = "rescue";
+  let shadowModel = "";
+  let shadowTimer = null;
+  let shadowSeq = 0;
+  let aiProviders = null;
+
+  function shadowActionLabel(action, folder) {{
+    if (action === "file") return folder ? "File in " + folder : "File";
+    if (action === "wait") return "Wait, then file in " + folder;
+    return {{ keep: "Keep in Inbox", trash: "Trash", junk: "Junk" }}[action] || "";
+  }}
+
+  function shadowModelLabel(provider, model) {{
+    return (provider === "agy" ? "Antigravity" : provider === "claude" ? "Claude" : provider) + ": " + model;
+  }}
+
+  function renderShadow(d) {{
+    const $ = (id) => document.getElementById(id);
+    const run = d.run;
+    const s = d.settings;
+    $("shadowRunBtn").classList.toggle("hidden", d.running);
+    $("shadowRunBtn").textContent = s.enabled ? "Check Mail Now" : "Turn On in Settings";
+    $("shadowStopBtn").classList.toggle("hidden", !d.running);
+    if (!d.running) $("shadowStopBtn").disabled = false;
+    $("shadowProgWrap").classList.toggle("hidden", !d.running);
+
+    if (d.running) {{
+      const total = run ? Number(run.total) : 0;
+      const done = run ? Number(run.done) + Number(run.errors) : 0;
+      const pct = total ? Math.round((done / total) * 100) : 0;
+      $("shadowProgFill").style.width = pct + "%";
+      $("shadowProgPct").textContent = pct + "%";
+      $("shadowProgLabel").textContent = total ? `${{done.toLocaleString()}} of ${{total.toLocaleString()}} emails checked` : "Getting ready...";
+      $("shadowStatus").textContent = run ? "Checking with " + shadowModelLabel(run.provider, run.model) : "";
+    }} else if (!s.enabled) {{
+      $("shadowStatus").textContent = "The AI second opinion is off for this account. No mail details are sent anywhere.";
+    }} else if (!run) {{
+      $("shadowStatus").textContent = "Ready. Using " + shadowModelLabel(s.provider, s.model) + ". No runs yet.";
+    }} else {{
+      const when = new Date(run.finished_at || run.started_at).toLocaleString();
+      const head = {{ done: "Last run finished", stopped: "Last run stopped", error: "Last run had a problem", interrupted: "Last run was interrupted" }}[run.status] || "Last run";
+      const failed = Number(run.errors) ? `, ${{Number(run.errors).toLocaleString()}} failed` : "";
+      $("shadowStatus").textContent = `${{head}} ${{when}}: ${{Number(run.done).toLocaleString()}} checked${{failed}}. ${{run.message || ""}}`;
+    }}
+
+    const checked = Number(d.counts.done);
+    const reviewed = d.feedback.ai + d.feedback.rules + d.feedback.neither;
+    $("shadowKpiDone").textContent = checked.toLocaleString();
+    $("shadowKpiQueued").textContent = Number(d.counts.queued).toLocaleString();
+    $("shadowKpiAgree").textContent = checked ? Math.round((d.outcomes.agree / checked) * 100) + "%" : "\u2013";
+    $("shadowKpiRight").textContent = reviewed ? `${{d.feedback.ai}} of ${{reviewed}}` : "\u2013";
+
+    const sel = $("shadowModelSel");
+    const cur = d.viewing.provider + "|" + d.viewing.model;
+    const opts = d.models.map((m) => m.provider + "|" + m.model);
+    if (!opts.includes(cur)) opts.unshift(cur);
+    sel.classList.toggle("hidden", opts.length < 2);
+    sel.innerHTML = opts.map((k) => {{
+      const cut = k.indexOf("|");
+      return `<option value="${{esc(k)}}"${{k === cur ? " selected" : ""}}>${{esc(shadowModelLabel(k.slice(0, cut), k.slice(cut + 1)))}}</option>`;
+    }}).join("");
+
+    $("shadowOutcomes").innerHTML = Object.keys(SHADOW_OUTCOMES)
+      .filter((k) => k !== "error" || d.counts.error || d.outcome === "error")
+      .map((k) => {{
+        const n = k === "error" ? d.counts.error : d.outcomes[k];
+        return `<button type="button" class="btn btn-sm${{k === d.outcome ? " btn-primary" : ""}}" data-outcome="${{k}}" aria-pressed="${{k === d.outcome}}">${{SHADOW_OUTCOMES[k][0]}} (${{Number(n).toLocaleString()}})</button>`;
+      }}).join("");
+    $("shadowExplain").textContent = SHADOW_OUTCOMES[d.outcome][1];
+
+    if (!d.items.length) {{
+      $("shadowList").innerHTML = `<p class="muted">${{checked ? "Nothing here." : "Results appear here once the AI has checked some mail."}}</p>`;
+      return;
+    }}
+    const showVerdict = d.outcome !== "agree" && d.outcome !== "error";
+    const rows = d.items.map((it) => {{
+      const btn = (val, text) => `<button type="button" class="btn btn-sm${{it.feedback === val ? " btn-primary" : ""}}" data-fb="${{val}}" data-id="${{Number(it.id)}}" aria-pressed="${{it.feedback === val}}">${{text}}</button>`;
+      const verdict = showVerdict ? `<td><div class="row-gap">${{btn("ai", "AI")}}${{btn("rules", "Rules")}}${{btn("neither", "Neither")}}</div></td>` : "";
+      const ai = d.outcome === "error"
+        ? `<span class="muted">${{esc(it.error)}}</span>`
+        : `<strong>${{esc(shadowActionLabel(it.ai_action, it.ai_folder))}}</strong><div class="sub-meta">${{esc(it.ai_reason)}}</div>`;
+      return `<tr>
+        <td><strong>${{esc(it.subject || "(no subject)")}}</strong><div class="sub-meta">${{esc(it.sender_name)}} &lt;${{esc(it.sender_email)}}&gt; &middot; ${{esc(String(it.date_utc || "").slice(0, 10))}}</div></td>
+        <td>${{esc(shadowActionLabel(it.rule_action, it.rule_folder))}}<div class="sub-meta">${{esc(it.rule_name || "No rule matched")}}</div></td>
+        <td>${{ai}}</td>${{verdict}}</tr>`;
+    }}).join("");
+    const total = d.outcome === "error" ? d.counts.error : d.outcomes[d.outcome];
+    const more = total > d.items.length ? `<p class="help">Showing ${{d.items.length}} of ${{Number(total).toLocaleString()}}, unreviewed first.</p>` : "";
+    $("shadowList").innerHTML = `<div class="table-wrap"><table><thead><tr><th>Email</th><th>Your rules</th><th>AI</th>${{showVerdict ? "<th>Who was right?</th>" : ""}}</tr></thead><tbody>${{rows}}</tbody></table></div>${{more}}`;
+  }}
+
+  async function refreshShadow() {{
+    clearTimeout(shadowTimer);
+    const seq = ++shadowSeq;
+    let wait = 10000;
+    try {{
+      const d = await api(`/api/ai/shadow?outcome=${{encodeURIComponent(shadowOutcome)}}&model=${{encodeURIComponent(shadowModel)}}`);
+      if (seq !== shadowSeq) return;
+      renderShadow(d);
+      if (d.running) wait = 1500;
+    }} catch (err) {{
+      if (seq !== shadowSeq) return;
+      document.getElementById("shadowStatus").textContent = "Error: " + err.message;
+    }}
+    if (activeTab === "shadow") shadowTimer = setTimeout(refreshShadow, wait);
+  }}
+
+  async function shadowPost(path, body = {{}}) {{
+    try {{
+      await api(path, "POST", body);
+      await refreshShadow();
+    }} catch (err) {{
+      document.getElementById("shadowStatus").textContent = "Error: " + err.message;
+    }}
+  }}
+
+  document.getElementById("shadowRunBtn").addEventListener("click", () => {{
+    if (!(state && state.ai_triage && state.ai_triage.enabled)) {{
+      switchTab("settings");
+      document.getElementById("aiEnabledChk").scrollIntoView({{ block: "center" }});
+      return;
+    }}
+    shadowModel = "";
+    shadowPost("/api/ai/shadow/run", {{ folder: activeFolder || "INBOX" }});
+  }});
+  document.getElementById("shadowStopBtn").addEventListener("click", (ev) => {{
+    ev.currentTarget.disabled = true;
+    shadowPost("/api/ai/shadow/stop");
+  }});
+  document.getElementById("shadowModelSel").addEventListener("change", (ev) => {{
+    shadowModel = ev.target.value;
+    refreshShadow();
+  }});
+  document.getElementById("shadowOutcomes").addEventListener("click", (ev) => {{
+    const b = ev.target.closest("[data-outcome]");
+    if (!b) return;
+    shadowOutcome = b.dataset.outcome;
+    refreshShadow();
+  }});
+  document.getElementById("shadowList").addEventListener("click", (ev) => {{
+    const b = ev.target.closest("[data-fb]");
+    if (!b) return;
+    const undo = b.getAttribute("aria-pressed") === "true";
+    shadowPost("/api/ai/shadow/feedback", {{ id: Number(b.dataset.id), value: undo ? "" : b.dataset.fb }});
+  }});
+  document.getElementById("shadowClearBtn").addEventListener("click", () => {{
+    if (confirm("Clear all recorded AI answers and your reviews for this account? Your mail is not affected.")) {{
+      shadowPost("/api/ai/shadow/clear");
+    }}
+  }});
+
+  function fillAiModels(preferred) {{
+    const p = (aiProviders || []).find((x) => x.id === document.getElementById("aiProviderSel").value);
+    if (!p) return;
+    const want = preferred || p.default_model;
+    const models = p.models.some((m) => m.id === want) ? p.models : [{{ id: want, label: want }}, ...p.models];
+    document.getElementById("aiModelSel").innerHTML = models.map((m) =>
+      `<option value="${{esc(m.id)}}"${{m.id === want ? " selected" : ""}}>${{esc(m.label)}}${{m.id === p.default_model ? " (default)" : ""}}</option>`).join("");
+    document.getElementById("aiProviderNote").textContent = p.note;
+  }}
+
+  async function renderAiSettings() {{
+    const s = state && state.ai_triage;
+    if (!s) return;
+    if (!aiProviders) {{
+      document.getElementById("aiFeedback").textContent = "Looking for AI apps on this Mac...";
+      try {{
+        aiProviders = (await api("/api/ai/providers")).providers;
+        document.getElementById("aiFeedback").textContent = aiProviders.some((p) => p.installed)
+          ? "" : "No supported AI app found. Install Claude Code or Antigravity and sign in, then reload this page.";
+      }} catch (err) {{
+        document.getElementById("aiFeedback").textContent = "Error: " + err.message;
+        return;
+      }}
+    }}
+    const cur = state.ai_triage;
+    document.getElementById("aiEnabledChk").checked = cur.enabled;
+    document.getElementById("aiIncludeTextChk").checked = cur.include_text;
+    const maxSel = document.getElementById("aiMaxSel");
+    if (![...maxSel.options].some((o) => o.value === String(cur.max_per_run))) maxSel.add(new Option(String(cur.max_per_run)));
+    maxSel.value = String(cur.max_per_run);
+    document.getElementById("aiProviderSel").innerHTML = aiProviders.map((p) =>
+      `<option value="${{esc(p.id)}}"${{p.id === cur.provider ? " selected" : ""}}${{p.installed ? "" : " disabled"}}>${{esc(p.label)}}${{p.installed ? "" : " (not installed)"}}</option>`).join("");
+    fillAiModels(cur.model);
+  }}
+
+  document.getElementById("aiProviderSel").addEventListener("change", () => fillAiModels(""));
+  document.getElementById("aiSaveBtn").addEventListener("click", async () => {{
+    const fb = document.getElementById("aiFeedback");
+    fb.textContent = "Saving...";
+    try {{
+      const res = await api("/api/settings", "POST", {{
+        ai_triage: {{
+          enabled: document.getElementById("aiEnabledChk").checked,
+          provider: document.getElementById("aiProviderSel").value,
+          model: document.getElementById("aiModelSel").value,
+          include_text: document.getElementById("aiIncludeTextChk").checked,
+          max_per_run: Number(document.getElementById("aiMaxSel").value),
+        }},
+      }});
+      state.ai_triage = res.ai_triage;
+      shadowModel = "";
+      fb.textContent = res.ai_triage.enabled ? "Saved. Open the AI Shadow Mode tab and choose Check Mail Now." : "Saved. The AI second opinion is off.";
+    }} catch (err) {{
+      fb.textContent = "Error: " + err.message;
+    }}
+  }});
+  document.getElementById("aiTestBtn").addEventListener("click", async (ev) => {{
+    const btn = ev.currentTarget;
+    const fb = document.getElementById("aiFeedback");
+    btn.disabled = true;
+    fb.textContent = "Asking the AI about two made-up emails...";
+    try {{
+      const res = await api("/api/ai/test", "POST", {{
+        provider: document.getElementById("aiProviderSel").value,
+        model: document.getElementById("aiModelSel").value,
+      }});
+      fb.textContent = `Works (${{res.seconds}}s). ` + res.answers.map((a) => `"${{a.subject}}": ${{shadowActionLabel(a.action, a.folder)}}`).join("; ");
+    }} catch (err) {{
+      fb.textContent = err.message;
+    }} finally {{
+      btn.disabled = false;
+    }}
+  }});
+
   loadInitial().catch((err) => {{
     document.getElementById("headerSubtitle").textContent = "Error: " + err.message;
   }});
@@ -5617,6 +5947,18 @@ def start_ui_server(
                 profile_reg, pid, data_dir, db_path, config_path, rules_path
             )
 
+    def _start_shadow(s_db: Path, s_config: Path, s_rules: Path, folder: str, source: str) -> str | None:
+        """Start the AI second opinion in the background if it is on. Never raises."""
+        try:
+            if not resolve_ai_settings(load_config(s_config))["enabled"] or is_running(s_db):
+                return None
+            return jobs.start(
+                "shadow",
+                lambda log_fn, _prog: run_shadow(s_db, s_config, s_rules, folder=folder, source=source, log=log_fn),
+            )
+        except Exception:
+            return None
+
     server_ref: dict[str, ThreadingHTTPServer] = {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -5689,6 +6031,27 @@ def start_ui_server(
                     HTTPStatus.OK,
                     {"active_profile": cur_pid, "profiles": profs},
                 )
+                return
+
+            if parsed.path == "/api/ai/providers":
+                self._send_json(HTTPStatus.OK, {"providers": describe_providers()})
+                return
+
+            if parsed.path == "/api/ai/shadow":
+                qs = urllib.parse.parse_qs(parsed.query)
+                _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, _cur_rules_path = _active_context()
+                conn = init_db(cur_db_path)
+                try:
+                    report = shadow_report(
+                        conn,
+                        cur_db_path,
+                        resolve_ai_settings(load_config(cur_config_path)),
+                        outcome=(qs.get("outcome") or ["rescue"])[0],
+                        model_key=(qs.get("model") or [""])[0],
+                    )
+                finally:
+                    conn.close()
+                self._send_json(HTTPStatus.OK, report)
                 return
 
             if parsed.path == "/api/sweep/folders":
@@ -5797,6 +6160,7 @@ def start_ui_server(
                         "email": str(cfg.get("email", "")),
                         "calendar_email": str(cfg.get("calendar_email", "")),
                         "connection": conn_settings,
+                        "ai_triage": resolve_ai_settings(cfg),
                         "provider_presets": PROVIDER_PRESETS,
                         "topic_specs": UNIVERSAL_TOPIC_SPECS,
                         "resolved_topics": resolve_topic_config(conn_settings["enabled_topics"]),
@@ -6125,6 +6489,53 @@ def start_ui_server(
                 )
                 return
 
+            if parsed.path == "/api/ai/test":
+                try:
+                    res = test_provider(str(body.get("provider") or ""), str(body.get("model") or ""))
+                except ProviderError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
+            if parsed.path.startswith("/api/ai/shadow/"):
+                verb = parsed.path.rsplit("/", 1)[1]
+                _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, cur_rules_path = _active_context()
+                if verb == "run":
+                    folder = str(body.get("folder") or "INBOX").strip() or "INBOX"
+                    if _start_shadow(cur_db_path, cur_config_path, cur_rules_path, folder, "manual") is None:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "Already running, or the AI second opinion is turned off in Settings."},
+                        )
+                        return
+                    # Give the run a moment to take its lock so the page's next look shows it
+                    for _ in range(20):
+                        if is_running(cur_db_path):
+                            break
+                        time.sleep(0.05)
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+                conn = init_db(cur_db_path)
+                try:
+                    if verb == "stop":
+                        ok = request_stop(conn)
+                    elif verb == "feedback":
+                        ok = set_feedback(conn, int(body.get("id") or 0), str(body.get("value") or ""))
+                    elif verb == "clear":
+                        if is_running(cur_db_path):
+                            self._send_json(HTTPStatus.CONFLICT, {"error": "Stop the current run first."})
+                            return
+                        clear_results(conn)
+                        ok = True
+                    else:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                        return
+                finally:
+                    conn.close()
+                self._send_json(HTTPStatus.OK, {"ok": ok})
+                return
+
             if parsed.path == "/api/settings":
                 _cur_pid, _cur_data_dir, _cur_db_path, cur_config_path, cur_rules_path = _active_context()
                 allowed_keys = {
@@ -6140,6 +6551,8 @@ def start_ui_server(
                     "sent_folder",
                 }
                 updates = {k: v for k, v in body.items() if k in allowed_keys}
+                if isinstance(body.get("ai_triage"), dict):
+                    updates["ai_triage"] = resolve_ai_settings({"ai_triage": body["ai_triage"]})
                 cfg = save_config_settings(cur_config_path, updates)
                 conn_settings = resolve_connection_settings(cfg)
 
@@ -6178,6 +6591,7 @@ def start_ui_server(
                     {
                         "ok": True,
                         "connection": conn_settings,
+                        "ai_triage": resolve_ai_settings(cfg),
                         "resolved_topics": resolve_topic_config(conn_settings["enabled_topics"]),
                         "rules": rules_updated,
                         "added_count": added_count,
@@ -6264,6 +6678,7 @@ def start_ui_server(
                         generate_reports(conn, target_folder, cur_data_dir)
                         prog_fn(100, "Scan complete!")
                         log_fn("Scan complete!")
+                        _start_shadow(cur_db_path, cur_config_path, _cur_rules_path, target_folder, "scan")
                         return {"synced": len(missing), "total": len(live_uids), "folder": target_folder}
                     finally:
                         conn.close()
@@ -6458,6 +6873,7 @@ def start_ui_server(
                             )
                             total_planned = plan["total_folder_moves"] + plan["total_trash_moves"]
                             if total_planned > 0:
+                                queue_before_cleanup(conn, cur_config_path, rules_obj, target_folder, ignore_ro)
                                 email_addr, app_pw = load_credentials(cur_config_path)
                                 cached_uv = get_folder_uidvalidity(conn, target_folder)
                                 with create_imap_client(email_addr, app_pw, cfg) as client:
@@ -6524,6 +6940,7 @@ def start_ui_server(
                         generate_reports(conn, target_folder, cur_data_dir)
                         prog_fn(100, f"Complete! {moved_ok:,} moved/trashed.")
                         log_fn(f"Done! {unsub_ok} unsubscribed, {moved_ok:,} emails moved/trashed (Run ID: {exec_run_id}).")
+                        _start_shadow(cur_db_path, cur_config_path, cur_rules_path, target_folder, "cleanup")
                         return {"unsubscribed": unsub_ok, "moved": moved_ok, "run_id": exec_run_id}
                     finally:
                         conn.close()

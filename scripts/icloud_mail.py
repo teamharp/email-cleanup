@@ -20,6 +20,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from ai_triage import queue_before_cleanup, resolve_ai_settings, run_shadow, shadow_report
 from app_shortcut import install_macos_app
 from ai_assist import (
     apply_rule_proposal,
@@ -562,6 +563,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 )
 
             _print_apply_plan(plan, trash_folder)
+            # Snapshot for the optional AI second opinion; the moves below drop this mail from the cache
+            queue_before_cleanup(conn, Path(args.config), rules, args.folder, ignore_ro)
             _, live_uidvalidity = client.select_folder(args.folder, readonly=True)
             if (cached_uidvalidity is None and live_uidvalidity > 0) or (
                 cached_uidvalidity is not None and cached_uidvalidity != live_uidvalidity
@@ -1079,7 +1082,48 @@ def cmd_run_scheduled(args: argparse.Namespace) -> int:
             cmd_apply(apply_ns)
         else:
             print(f"Skipping cleanup (--include-cleanup set, but {rules_path} not found).")
+
+    # Last, and never able to fail the scheduled run: it only records what the AI would have done
+    try:
+        if resolve_ai_settings(load_config(Path(args.config)))["enabled"]:
+            run_shadow(
+                Path(args.db), Path(args.config), Path(args.data_dir) / "rules.json",
+                folder=args.folder, source="schedule", log=lambda m: print(m, flush=True),
+            )
+    except Exception as exc:
+        print(f"Note: AI second opinion skipped ({exc}).", file=sys.stderr)
     return 0
+
+
+def cmd_ai_shadow(args: argparse.Namespace) -> int:
+    """Run the AI second opinion now, or print its totals. Never changes the mailbox."""
+    db_path, config_path = Path(args.db), Path(args.config)
+    ensure_data_dir(Path(args.data_dir))
+    settings = resolve_ai_settings(load_config(config_path))
+    rc = 0
+    if not args.status:
+        res = run_shadow(
+            db_path, config_path, Path(args.data_dir) / "rules.json",
+            folder=args.folder, source="cli", limit=args.limit, log=lambda m: print(m, flush=True),
+        )
+        if res["status"] in {"off", "busy", "error"}:
+            print(res["message"], file=sys.stderr)
+            rc = 1
+    conn = init_db(db_path)
+    try:
+        rep = shadow_report(conn, db_path, settings, limit=10)
+    finally:
+        conn.close()
+    o = rep["outcomes"]
+    print(f"\nAI second opinion: {'on' if settings['enabled'] else 'off'} | {settings['provider']} / {settings['model']}")
+    print(
+        f"  Checked {rep['counts']['done']:,}, waiting {rep['counts']['queued']:,}, failed {rep['counts']['error']:,}\n"
+        f"  Agrees with your rules           : {o['agree']:,}\n"
+        f"  Rules would trash, AI would not  : {o['rescue']:,}\n"
+        f"  Rules keep it, AI would remove it: {o['catch']:,}\n"
+        f"  Filed differently                : {o['sort']:,}"
+    )
+    return rc
 
 
 def cmd_init_rules(args: argparse.Namespace) -> int:
@@ -2527,6 +2571,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--batch-size", type=int, default=100, help="IMAP move batch size (default: 100)")
     p_apply.add_argument("--pause", type=float, default=0.3, help="Pause between move batches in seconds")
     p_apply.set_defaults(func=cmd_apply)
+
+    p_ai = sub.add_parser(
+        "ai-shadow", help="Record what the optional AI second opinion would do (never changes mail)"
+    )
+    p_ai.add_argument("--folder", default="INBOX", help="Cached folder (default: INBOX)")
+    p_ai.add_argument("--limit", type=int, default=None, help="Check at most this many messages")
+    p_ai.add_argument("--status", action="store_true", help="Only print totals")
+    p_ai.set_defaults(func=cmd_ai_shadow)
 
     p_unsub = sub.add_parser("unsubscribe", help="Dry-run or execute RFC 8058 one-click HTTPS unsubscribes")
     p_unsub.add_argument("--rules", default=None, help="Path to rules.json (default: <data-dir>/rules.json)")

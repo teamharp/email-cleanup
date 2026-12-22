@@ -154,7 +154,8 @@ _INLINE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", 
 FETCH_FIELDS = (
     "(UID FLAGS RFC822.SIZE INTERNALDATE BODYSTRUCTURE "
     "BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID "
-    "LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE AUTO-SUBMITTED)])"
+    "LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE AUTO-SUBMITTED "
+    "AUTHENTICATION-RESULTS)])"
 )
 
 TWO_PART_PUBLIC_SUFFIXES = {
@@ -1086,6 +1087,38 @@ def extract_download_links_from_raw_email(raw_bytes: bytes, max_links: int = 10)
     return links
 
 
+# Hosts whose Authentication-Results header is trusted, by the IMAP server the mail was read from. Anyone
+# can put such a header in a message they send, so results naming any other host are ignored.
+_AUTH_HOSTS_BY_IMAP_SUFFIX = {
+    "mail.me.com": ("icloud.com", "apple.com", "me.com"),
+    "gmail.com": ("google.com",),
+    "googlemail.com": ("google.com",),
+    "fastmail.com": ("messagingengine.com",),
+    "yahoo.com": ("yahoo.com",),
+    "aol.com": ("yahoo.com", "aol.com"),
+}
+_DMARC_RE = re.compile(r"\bdmarc\s*=\s*([a-z]+)", re.IGNORECASE)
+
+
+def parse_sender_auth(header_values: list[str], imap_host: str) -> str:
+    """Return the mailbox provider's own DMARC verdict: 'pass', 'fail', 'none', or '' when unknown."""
+    host = str(imap_host or "").strip().lower()
+    trusted: tuple[str, ...] = ()
+    for suffix, hosts in _AUTH_HOSTS_BY_IMAP_SUFFIX.items():
+        if host == suffix or host.endswith("." + suffix):
+            trusted = hosts
+    for value in header_values:  # topmost first: the receiving server adds its header above the sender's
+        server, _, results = str(value or "").partition(";")
+        server_id = (server.split() or [""])[0].lower()
+        if not any(server_id == t or server_id.endswith("." + t) for t in trusted):
+            continue
+        m = _DMARC_RE.search(results)
+        if m:
+            verdict = m.group(1).lower()
+            return verdict if verdict in {"pass", "fail", "none"} else ""
+    return ""
+
+
 def parse_raw_headers(
     uid: int, meta_bytes: bytes, header_bytes: bytes, folder: str
 ) -> dict[str, Any]:
@@ -1181,6 +1214,7 @@ def parse_raw_headers(
         "has_attachments": 1 if att_names else 0,
         "attachment_names": json.dumps(att_names),
         "attachment_exts": json.dumps(att_exts),
+        "auth_results": [str(v) for v in (msg.get_all("Authentication-Results") or [])],
     }
 
 
@@ -1707,6 +1741,8 @@ class ICloudIMAPClient:
                     if status != "OK":
                         raise RuntimeError(f"UID FETCH returned {status}")
                     rows = parse_fetch_response(data or [], folder)
+                    for row in rows:
+                        row["sender_auth"] = parse_sender_auth(row.pop("auth_results", []), self.host)
                     last_err = None
                     break
                 except (imaplib.IMAP4.abort, OSError, EOFError, RuntimeError) as exc:
