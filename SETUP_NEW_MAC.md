@@ -75,7 +75,7 @@ To test a completely fresh setup on an existing Mac without touching your live `
 
 ```zsh
 cd ~/gemini/email-cleanup
-python3 -m unittest discover -s scripts -p "test_toolkit.py" -v
+python3 -m unittest discover -s scripts -p "test_*.py" -v
 
 mkdir -p /tmp/email-cleanup-dryrun
 ICLOUD_CLEANUP_DIR=/tmp/email-cleanup-dryrun python3 email_cleanup.py init-rules

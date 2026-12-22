@@ -2011,9 +2011,9 @@ def _build_html_page(session_token: str) -> str:
         <div id="aiProviderNote" class="help" style="margin-bottom:10px;"></div>
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.9rem;margin-bottom:10px;">
           <input id="aiIncludeTextChk" type="checkbox">
-          <span><strong>Also send the first 400 characters of each message</strong> (off: only sender, subject, date, and header facts are sent)</span>
+          <span><strong>Also send the first 400 characters of each message</strong> (off: only sender, subject, date, and header facts are sent; mail that cleanup already moved is judged without its text)</span>
         </label>
-        <p class="help" style="margin-bottom:12px;">These details go to the company behind the AI app you pick, under your own account there. VIP and flagged mail is never sent, and personal mail from people you write to is normally skipped.</p>
+        <p class="help" style="margin-bottom:12px;">These details go to the company behind the AI app you pick, under your own account there. VIP and flagged mail is skipped, and so is most personal mail from people you write to.</p>
         <div id="aiFeedback" class="help" style="margin-bottom:10px;"></div>
         <div class="row-gap">
           <button id="aiSaveBtn" class="btn btn-primary" type="button">Save AI Settings</button>

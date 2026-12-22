@@ -387,6 +387,126 @@ class TestShadowRuns(ShadowTriageCase):
         rs.assert_called_once()
 
 
+class FakeMailbox:
+    """Stands in for the IMAP client in the real cleanup paths and records every move."""
+
+    def __init__(self) -> None:
+        self.moves: list[tuple[str, tuple[int, ...]]] = []
+
+    def __enter__(self) -> "FakeMailbox":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def list_folders(self, include_status: bool = False) -> list[dict]:
+        return [{"name": n, "special_use": u, "noselect": False} for n, u in (("INBOX", ""), ("Trash", "\\Trash"))]
+
+    def select_folder(self, folder: str, readonly: bool = True) -> tuple[int, int]:
+        return 3, 7
+
+    def normalize_folder_name(self, name: str, _folders: object) -> str:
+        return name
+
+    def move_uids_batched(self, _src: str, dest: str, uids: list[int], on_batch=None, **_kw: object) -> None:
+        self.moves.append((dest, tuple(sorted(uids))))
+        on_batch(uids, True, "", len(uids), len(uids))
+
+
+MAIL = [
+    ("a@shop.example", "Your statement"),
+    ("a@bank.example", "Hello"),
+    ("x@unknown.example", "You won a prize"),
+]
+EXPECTED_MOVES = [("Finance", (2,)), ("Trash", (1,))]
+
+
+class TestCleanupIsUnaffected(ShadowTriageCase):
+    """AI off, on, and broken must all move exactly the same mail."""
+
+    def fresh(self, **ai: object) -> FakeMailbox:
+        for p in self.dir.glob("mail_cache.db*"):
+            p.unlink()
+        self.configure(**ai)
+        self.seed([_row(i + 1, s, t) for i, (s, t) in enumerate(MAIL)])
+        return FakeMailbox()
+
+    def cached(self) -> set[int]:
+        conn = db.init_db(self.db)
+        try:
+            return db.get_cached_uids(conn, "INBOX")
+        finally:
+            conn.close()
+
+    def test_cli_apply(self) -> None:
+        def apply(box: FakeMailbox) -> None:
+            args = icloud_mail.build_parser().parse_args(["--data-dir", str(self.dir), "apply", "--execute"])
+            icloud_mail._resolve_runtime_paths(args)
+            with unittest.mock.patch.object(icloud_mail, "create_imap_client", return_value=box), \
+                    unittest.mock.patch.object(icloud_mail, "load_credentials", return_value=("me@icloud.com", "x")), \
+                    unittest.mock.patch("sys.stdout"):
+                self.assertEqual(icloud_mail.cmd_apply(args), 0)
+            self.assertEqual(sorted(box.moves), EXPECTED_MOVES)
+            self.assertEqual(self.cached(), {3})
+
+        apply(self.fresh(enabled=False))
+        self.assertEqual(self.rows(), {})
+        apply(self.fresh())
+        self.assertEqual({u: r["rule_action"] for u, r in self.rows().items()}, {1: "trash", 3: "keep"})
+        box = self.fresh()
+        with unittest.mock.patch.object(ai_triage, "queue_candidates", side_effect=RuntimeError("boom")):
+            apply(box)
+        self.assertEqual(self.rows(), {})
+
+    def test_web_execute_then_starts_a_shadow_run(self) -> None:
+        def execute(box: FakeMailbox) -> None:
+            srv, _url, token = web_ui.start_ui_server(
+                data_dir=self.dir, db_path=self.db, config_path=self.config, rules_path=self.rules,
+                cli_script_path=SCRIPTS_DIR / "icloud_mail.py", port=0,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+            def call(path: str, body: dict | None = None) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv.server_port}{path}",
+                    data=None if body is None else json.dumps(body).encode(), headers={"X-CSRF-Token": token},
+                )
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    return json.loads(r.read())
+
+            try:
+                with unittest.mock.patch.object(web_ui, "create_imap_client", return_value=box), \
+                        unittest.mock.patch.object(web_ui, "load_credentials", return_value=("me@icloud.com", "x")):
+                    job_id = call("/api/execute", {"run_unsubscribe": False})["job_id"]
+                    job = {"status": "running"}
+                    while job["status"] == "running":
+                        time.sleep(0.05)
+                        job = call("/api/job/" + job_id)
+                self.assertEqual((job["status"], job["error"]), ("done", ""))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            self.assertEqual(sorted(box.moves), EXPECTED_MOVES)
+            self.assertEqual(self.cached(), {3})
+
+        execute(self.fresh(enabled=False))
+        self.assertEqual((self.rows(), self.calls()), ({}, []))
+
+        execute(self.fresh())
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and {r["status"] for r in self.rows().values()} != {"done"}:
+            time.sleep(0.1)
+        self.assertEqual({u: r["outcome"] for u, r in self.rows().items()}, {1: "rescue", 3: "catch"})
+        while ai_triage.is_running(self.db):
+            time.sleep(0.05)
+
+        box = self.fresh()
+        with unittest.mock.patch.object(ai_triage, "queue_candidates", side_effect=RuntimeError("boom")):
+            execute(box)
+            while ai_triage.is_running(self.db):
+                time.sleep(0.05)
+
+
 class TestShadowWebApi(ShadowTriageCase):
     def test_settings_run_progress_and_feedback(self) -> None:
         self.configure(enabled=False)

@@ -121,7 +121,7 @@ Personal configuration, cached headers, and rules are stored on your machine in 
 
 ### What the AI second opinion sends
 
-Nothing, until you turn it on for an account. Then, for the mail it checks, your chosen AI app sends its provider the sender, subject, date, read state, attachment types, and a few header facts (DMARC result, whether you have written to the sender, whether it is bulk mail), plus the names of the folders your rules use. The first 400 characters of each message are sent only if you also turn that on, and are not stored by this app. VIP and flagged mail is never sent.
+Nothing, until you turn it on for an account. Then, for the mail it checks, your chosen AI app sends its provider the sender, subject, date, read state, attachment types, and a few header facts (DMARC result, whether you have written to the sender, whether it is bulk mail, and the reply-to domain when it differs), plus the names of the folders your rules use. The first 400 characters of each message are sent only if you also turn that on, and are not stored by this app. Mail that cleanup has already moved is judged without its text. VIP and flagged mail is skipped when mail is picked for checking.
 
 Email can contain text written to trick an AI. The model can only answer with one of four actions and a folder your rules already use, and the answer is only recorded. Claude Code runs with all tools off. Antigravity has no such switch, so each call denies command, file, web-page, and MCP access; its built-in web search cannot be denied, so a call that uses any tool is stopped and its answer discarded. Antigravity also keeps its own local history of these conversations.
 
