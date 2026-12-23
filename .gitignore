@@ -18,6 +18,7 @@ config.json
 profiles.json
 rules.json
 rules.*.json
+memory.md
 !scripts/rules.example.json
 top_senders.json
 triage_report.html

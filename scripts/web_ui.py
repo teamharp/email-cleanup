@@ -25,14 +25,19 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from ai_triage import (
+    MemoryConflict,
     ProviderError,
+    ask_again,
     clear_results,
     describe_providers,
     is_running,
+    memory_view,
     queue_before_cleanup,
+    remember,
     request_stop,
     resolve_ai_settings,
     run_shadow,
+    save_memory,
     set_feedback,
     shadow_report,
     test_provider,
@@ -1078,6 +1083,12 @@ def _build_html_page(session_token: str) -> str:
     box-shadow: 0 -4px 16px rgba(0,0,0,0.12);
     z-index: 40;
   }}
+  .why-panel {{
+    position: sticky;
+    bottom: 12px;
+    z-index: 30;
+    border-color: var(--accent);
+  }}
   .log-box {{
     background: #0b1017;
     color: #dbe7f5;
@@ -1780,13 +1791,50 @@ def _build_html_page(session_token: str) -> str:
         <div class="kpi"><div class="kpi-label">Emails Checked</div><div id="shadowKpiDone" class="kpi-val">0</div></div>
         <div class="kpi"><div class="kpi-label">Waiting</div><div id="shadowKpiQueued" class="kpi-val">0</div></div>
         <div class="kpi"><div class="kpi-label">Agrees With Rules</div><div id="shadowKpiAgree" class="kpi-val">&ndash;</div></div>
-        <div class="kpi"><div class="kpi-label">You Sided With AI</div><div id="shadowKpiRight" class="kpi-val">&ndash;</div></div>
+        <div class="kpi"><div class="kpi-label">You Sided With AI</div><div id="shadowKpiRight" class="kpi-val">&ndash;</div><div id="shadowKpiMem" class="help"></div></div>
       </section>
 
       <div class="card">
         <div id="shadowOutcomes" class="row-gap" style="flex-wrap:wrap;margin-bottom:8px;"></div>
         <div id="shadowExplain" class="help" style="margin-bottom:10px;"></div>
         <div id="shadowList"></div>
+      </div>
+
+      <div id="whyPanel" class="card why-panel hidden" role="region" aria-labelledby="whyTitle">
+        <div id="whyTitle" style="font-weight:600;margin-bottom:8px;"></div>
+        <div id="whyForm">
+          <div class="field" style="max-width:none;">
+            <label for="whyText">Why? (optional)</label>
+            <input id="whyText" type="text" maxlength="300" autocomplete="off" placeholder="What should the AI know next time?">
+          </div>
+          <div class="row-gap" style="flex-wrap:wrap;">
+            <select id="whyScope" class="btn" aria-label="What this note covers">
+              <option value="sender">Only this sender</option>
+              <option value="me">About me (used for all mail)</option>
+            </select>
+            <button id="whySaveBtn" class="btn btn-primary" type="button">Save to Memory</button>
+            <button id="whySkipBtn" class="btn" type="button">Skip</button>
+          </div>
+        </div>
+        <div id="whyDone" class="row-gap hidden">
+          <button id="whyAskBtn" class="btn btn-primary" type="button">Ask Again About This Email</button>
+          <button id="whyCloseBtn" class="btn" type="button">Done</button>
+        </div>
+        <div id="whyFeedback" class="help" style="margin-top:8px;" role="status"></div>
+      </div>
+
+      <div class="card">
+        <h2>Memory</h2>
+        <p class="subtitle">What the AI knows about you. It grows as you answer "Why?", and you can edit it here. Notes are sent to your AI app's provider with the mail it checks, so leave out anything private.</p>
+        <div class="field" style="max-width:none;">
+          <label for="memoryText">memory.md</label>
+          <textarea id="memoryText" rows="10" spellcheck="true" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:0.85rem;"></textarea>
+        </div>
+        <div id="memoryFeedback" class="help" style="margin-bottom:10px;" role="status"></div>
+        <div class="row-gap">
+          <button id="memorySaveBtn" class="btn btn-primary" type="button">Save Memory</button>
+          <button id="memoryReloadBtn" class="btn" type="button">Reload</button>
+        </div>
       </div>
       <div class="row-gap" style="justify-content:flex-end;">
         <button id="shadowClearBtn" class="btn btn-sm" type="button">Clear Shadow Results</button>
@@ -2013,7 +2061,7 @@ def _build_html_page(session_token: str) -> str:
           <input id="aiIncludeTextChk" type="checkbox">
           <span><strong>Also send the first 400 characters of each message</strong> (off: only sender, subject, date, and header facts are sent; mail that cleanup already moved is judged without its text)</span>
         </label>
-        <p class="help" style="margin-bottom:12px;">These details go to the company behind the AI app you pick, under your own account there. VIP and flagged mail is skipped, and so is most personal mail from people you write to.</p>
+        <p class="help" style="margin-bottom:12px;">These details go to the company behind the AI app you pick, under your own account there. VIP and flagged mail is skipped, and so is most personal mail from people you write to. Notes in Memory (AI Shadow Mode tab) are sent too.</p>
         <div id="aiFeedback" class="help" style="margin-bottom:10px;"></div>
         <div class="row-gap">
           <button id="aiSaveBtn" class="btn btn-primary" type="button">Save AI Settings</button>
@@ -4024,6 +4072,9 @@ const TOPIC_SPECS = {topics_js};
   }}
 
   function resetClientViewForProfileSwitch() {{
+    closeWhy();
+    document.getElementById("memoryText").value = memoryLoaded = "";
+    if (activeTab === "shadow") {{ refreshShadow(); loadMemory(true); }}
     activeFolder = "INBOX";
     ignoreReadOnly = false;
     uiModeSessionOverride = null;
@@ -4159,7 +4210,7 @@ const TOPIC_SPECS = {topics_js};
       document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
     }});
     document.getElementById("cleanupBar").classList.toggle("hidden", !(state && state.configured && name === "cleanup"));
-    if (name === "shadow") refreshShadow();
+    if (name === "shadow") {{ refreshShadow(); loadMemory(); }}
     else clearTimeout(shadowTimer);
     if (name === "settings") renderAiSettings();
   }}
@@ -5602,6 +5653,10 @@ const TOPIC_SPECS = {topics_js};
   let shadowTimer = null;
   let shadowSeq = 0;
   let aiProviders = null;
+  let shadowItems = [];
+  let whyRow = null;
+  let memoryVersion = "";
+  let memoryLoaded = "";
 
   function shadowActionLabel(action, folder) {{
     if (action === "file") return folder ? "File in " + folder : "File";
@@ -5644,10 +5699,13 @@ const TOPIC_SPECS = {topics_js};
 
     const checked = Number(d.counts.done);
     const reviewed = d.feedback.ai + d.feedback.rules + d.feedback.neither;
+    const fm = d.feedback_with_memory;
+    const reviewedMem = fm.ai + fm.rules + fm.neither;
     $("shadowKpiDone").textContent = checked.toLocaleString();
     $("shadowKpiQueued").textContent = Number(d.counts.queued).toLocaleString();
     $("shadowKpiAgree").textContent = checked ? Math.round((d.outcomes.agree / checked) * 100) + "%" : "\u2013";
     $("shadowKpiRight").textContent = reviewed ? `${{d.feedback.ai}} of ${{reviewed}}` : "\u2013";
+    $("shadowKpiMem").textContent = reviewedMem ? `With memory: ${{fm.ai}} of ${{reviewedMem}}` : "";
 
     const sel = $("shadowModelSel");
     const cur = d.viewing.provider + "|" + d.viewing.model;
@@ -5667,17 +5725,19 @@ const TOPIC_SPECS = {topics_js};
       }}).join("");
     $("shadowExplain").textContent = SHADOW_OUTCOMES[d.outcome][1];
 
+    shadowItems = d.items;
     if (!d.items.length) {{
       $("shadowList").innerHTML = `<p class="muted">${{checked ? "Nothing here." : "Results appear here once the AI has checked some mail."}}</p>`;
       return;
     }}
     const showVerdict = d.outcome !== "agree" && d.outcome !== "error";
+    const canAsk = s.enabled && d.viewing.provider === s.provider && d.viewing.model === s.model;
     const rows = d.items.map((it) => {{
       const btn = (val, text) => `<button type="button" class="btn btn-sm${{it.feedback === val ? " btn-primary" : ""}}" data-fb="${{val}}" data-id="${{Number(it.id)}}" aria-pressed="${{it.feedback === val}}">${{text}}</button>`;
-      const verdict = showVerdict ? `<td><div class="row-gap">${{btn("ai", "AI")}}${{btn("rules", "Rules")}}${{btn("neither", "Neither")}}</div></td>` : "";
+      const verdict = showVerdict ? `<td><div class="row-gap">${{btn("ai", "AI")}}${{btn("rules", "Rules")}}${{btn("neither", "Neither")}}</div>${{it.feedback && canAsk ? `<button type="button" class="btn btn-sm" style="margin-top:6px;" data-again="${{Number(it.id)}}">Ask Again</button>` : ""}}</td>` : "";
       const ai = d.outcome === "error"
         ? `<span class="muted">${{esc(it.error)}}</span>`
-        : `<strong>${{esc(shadowActionLabel(it.ai_action, it.ai_folder))}}</strong><div class="sub-meta">${{esc(it.ai_reason)}}</div>`;
+        : `<strong>${{esc(shadowActionLabel(it.ai_action, it.ai_folder))}}</strong><div class="sub-meta">${{esc(it.ai_reason)}}${{it.used_memory ? " &middot; used memory" : ""}}</div>`;
       return `<tr>
         <td><strong>${{esc(it.subject || "(no subject)")}}</strong><div class="sub-meta">${{esc(it.sender_name)}} &lt;${{esc(it.sender_email)}}&gt; &middot; ${{esc(String(it.date_utc || "").slice(0, 10))}}</div></td>
         <td>${{esc(shadowActionLabel(it.rule_action, it.rule_folder))}}<div class="sub-meta">${{esc(it.rule_name || "No rule matched")}}</div></td>
@@ -5706,12 +5766,114 @@ const TOPIC_SPECS = {topics_js};
 
   async function shadowPost(path, body = {{}}) {{
     try {{
-      await api(path, "POST", body);
+      const res = await api(path, "POST", body);
       await refreshShadow();
+      return res;
     }} catch (err) {{
       document.getElementById("shadowStatus").textContent = "Error: " + err.message;
+      return null;
     }}
   }}
+
+  // The "Why?" panel sits outside the results list, which is redrawn on a timer and would eat typing.
+  function closeWhy() {{
+    whyRow = null;
+    document.getElementById("whyText").value = "";
+    document.getElementById("whyPanel").classList.add("hidden");
+  }}
+
+  function openWhy(item, value) {{
+    const $ = (id) => document.getElementById(id);
+    if (whyRow && whyRow.id !== item.id && $("whyText").value.trim()) {{
+      $("whyFeedback").textContent = "Your last review was recorded. Save or skip this note before adding another.";
+      return;
+    }}
+    const same = whyRow && whyRow.id === item.id;
+    whyRow = item;
+    if (!same) {{ $("whyText").value = ""; $("whyScope").value = "sender"; }}
+    const who = {{ ai: "The AI was right", rules: "Your rules were right", neither: "Neither was right" }}[value];
+    $("whyTitle").textContent = `${{who}}: ${{item.sender_name || item.sender_email}}`;
+    $("whyFeedback").textContent = "";
+    $("whyForm").classList.remove("hidden");
+    $("whyDone").classList.add("hidden");
+    $("whyPanel").classList.remove("hidden");
+    $("whyText").focus({{ preventScroll: true }});
+  }}
+
+  function showMemory(m) {{
+    const box = document.getElementById("memoryText");
+    box.value = memoryLoaded = m.text;
+    memoryVersion = m.version;
+    const count = `${{m.about}} about you, ${{m.senders}} about senders.`;
+    document.getElementById("memoryFeedback").textContent = [count, ...m.problems].join(" ");
+  }}
+
+  async function loadMemory(force = false) {{
+    const box = document.getElementById("memoryText");
+    if (!force && box.value !== memoryLoaded) return;
+    try {{
+      showMemory(await api("/api/ai/memory"));
+    }} catch (err) {{
+      document.getElementById("memoryFeedback").textContent = "Error: " + err.message;
+    }}
+  }}
+
+  async function saveWhy() {{
+    const $ = (id) => document.getElementById(id);
+    if (!whyRow || $("whySaveBtn").disabled) return;
+    $("whySaveBtn").disabled = true;
+    try {{
+      await api("/api/ai/memory/add", "POST", {{ id: whyRow.id, scope: $("whyScope").value, note: $("whyText").value }});
+      $("whyText").value = "";
+      $("whyForm").classList.add("hidden");
+      $("whyDone").classList.remove("hidden");
+      $("whyFeedback").textContent = "Saved to memory. The AI will use it from the next check on.";
+      if ($("memoryText").value !== memoryLoaded) {{
+        $("memoryFeedback").textContent = "A new note was added while you were editing. Copy your edits, then choose Reload.";
+      }}
+      loadMemory();
+    }} catch (err) {{
+      $("whyFeedback").textContent = "Error: " + err.message;
+    }} finally {{
+      $("whySaveBtn").disabled = false;
+    }}
+  }}
+
+  async function askAgain(id) {{
+    const res = await shadowPost("/api/ai/shadow/again", {{ id }});
+    if (!res) return;
+    document.getElementById("shadowStatus").textContent = res.ok
+      ? "Back in the queue. Choose Check Mail Now to get a new answer."
+      : "That email could not be asked about again.";
+  }}
+
+  document.getElementById("whySaveBtn").addEventListener("click", saveWhy);
+  document.getElementById("whyText").addEventListener("keydown", (ev) => {{
+    if (ev.key === "Enter" && !ev.isComposing) saveWhy();
+    if (ev.key === "Escape") closeWhy();
+  }});
+  document.getElementById("whySkipBtn").addEventListener("click", closeWhy);
+  document.getElementById("whyCloseBtn").addEventListener("click", closeWhy);
+  document.getElementById("whyAskBtn").addEventListener("click", () => {{
+    const id = whyRow && whyRow.id;
+    closeWhy();
+    if (id) askAgain(id);
+  }});
+  document.getElementById("memoryReloadBtn").addEventListener("click", () => {{
+    const dirty = document.getElementById("memoryText").value !== memoryLoaded;
+    if (!dirty || confirm("Discard your unsaved edits to memory?")) loadMemory(true);
+  }});
+  document.getElementById("memorySaveBtn").addEventListener("click", async () => {{
+    try {{
+      showMemory(await api("/api/ai/memory", "POST", {{
+        text: document.getElementById("memoryText").value, version: memoryVersion,
+      }}));
+      const fb = document.getElementById("memoryFeedback");
+      fb.textContent = "Saved. " + fb.textContent;
+    }} catch (err) {{
+      document.getElementById("memoryFeedback").textContent = "Error: " + err.message;
+    }}
+  }});
 
   document.getElementById("shadowRunBtn").addEventListener("click", () => {{
     if (!(state && state.ai_triage && state.ai_triage.enabled)) {{
@@ -5736,14 +5898,23 @@ const TOPIC_SPECS = {topics_js};
     shadowOutcome = b.dataset.outcome;
     refreshShadow();
   }});
-  document.getElementById("shadowList").addEventListener("click", (ev) => {{
+  document.getElementById("shadowList").addEventListener("click", async (ev) => {{
+    const again = ev.target.closest("[data-again]");
+    if (again) {{
+      askAgain(Number(again.dataset.again));
+      return;
+    }}
     const b = ev.target.closest("[data-fb]");
     if (!b) return;
     const undo = b.getAttribute("aria-pressed") === "true";
-    shadowPost("/api/ai/shadow/feedback", {{ id: Number(b.dataset.id), value: undo ? "" : b.dataset.fb }});
+    const id = Number(b.dataset.id);
+    const value = undo ? "" : b.dataset.fb;
+    const item = shadowItems.find((it) => it.id === id);
+    const res = await shadowPost("/api/ai/shadow/feedback", {{ id, value }});
+    if (res && res.ok && value && item) openWhy(item, value);
   }});
   document.getElementById("shadowClearBtn").addEventListener("click", () => {{
-    if (confirm("Clear all recorded AI answers and your reviews for this account? Your mail is not affected.")) {{
+    if (confirm("Clear all recorded AI answers and your reviews for this account? Your mail and memory.md are not affected.")) {{
       shadowPost("/api/ai/shadow/clear");
     }}
   }});
@@ -6035,6 +6206,10 @@ def start_ui_server(
 
             if parsed.path == "/api/ai/providers":
                 self._send_json(HTTPStatus.OK, {"providers": describe_providers()})
+                return
+
+            if parsed.path == "/api/ai/memory":
+                self._send_json(HTTPStatus.OK, memory_view(_active_context()[2]))
                 return
 
             if parsed.path == "/api/ai/shadow":
@@ -6498,6 +6673,32 @@ def start_ui_server(
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
+            if parsed.path in ("/api/ai/memory", "/api/ai/memory/add"):
+                cur_db_path = _active_context()[2]
+                try:
+                    if parsed.path == "/api/ai/memory":
+                        save_memory(cur_db_path, str(body.get("text") or ""), str(body.get("version") or ""))
+                    else:
+                        conn = init_db(cur_db_path)
+                        try:
+                            found = remember(
+                                conn, cur_db_path, int(body.get("id") or 0),
+                                str(body.get("scope") or ""), str(body.get("note") or ""),
+                            )
+                        finally:
+                            conn.close()
+                        if not found:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "That email is no longer listed."})
+                            return
+                except MemoryConflict as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, memory_view(cur_db_path))
+                return
+
             if parsed.path.startswith("/api/ai/shadow/"):
                 verb = parsed.path.rsplit("/", 1)[1]
                 _cur_pid, _cur_data_dir, cur_db_path, cur_config_path, cur_rules_path = _active_context()
@@ -6522,6 +6723,10 @@ def start_ui_server(
                         ok = request_stop(conn)
                     elif verb == "feedback":
                         ok = set_feedback(conn, int(body.get("id") or 0), str(body.get("value") or ""))
+                    elif verb == "again":
+                        ok = ask_again(
+                            conn, int(body.get("id") or 0), resolve_ai_settings(load_config(cur_config_path))
+                        )
                     elif verb == "clear":
                         if is_running(cur_db_path):
                             self._send_json(HTTPStatus.CONFLICT, {"error": "Stop the current run first."})
