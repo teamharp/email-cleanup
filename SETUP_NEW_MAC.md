@@ -30,9 +30,9 @@ python3 --version
 
 ---
 
-## 2. Create the Native `Mail Cleanup.app` Shortcut
+## 2. Create `Mail Cleanup.app`
 
-Generate a local macOS app launcher on Desktop or `~/Applications` (compiled locally on the Mac, so macOS Gatekeeper never blocks it):
+Build the app on Desktop or `~/Applications` (compiled locally on the Mac, so macOS Gatekeeper never blocks it). For its own window, install Apple's command line tools first with `xcode-select --install`; otherwise it opens in Chrome:
 
 ```zsh
 cd ~/gemini/email-cleanup
@@ -41,7 +41,7 @@ python3 email_cleanup.py install-app
 python3 email_cleanup.py install-app --dest ~/Applications
 ```
 
-Double-click **`Mail Cleanup.app`** anytime to open the Guided Triage Web UI.
+Double-click **`Mail Cleanup.app`** anytime to open the Guided Triage screen. Closing the window shuts it down.
 
 ---
 

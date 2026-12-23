@@ -24,7 +24,7 @@ Built around strict read-first safety: header scanning never marks unread emails
 - **Post-INBOX Multi-Folder Sweep (`sweep` & Web UI):**
   - Sweeps non-system, non-`INBOX`, non-`Saved/*` folders into your `Saved/` hierarchy using your rules plus per-folder `legacy_folder_map` fallbacks (`keep` leaves folders untouched), grouped under one `run_id` for 1-click Undo.
 - **Multi-Account Switcher:** Manage multiple IMAP accounts (`iCloud`, `Gmail`, `Yahoo`, `Fastmail`, etc.) with isolated caches and rules from the top-right account selector.
-- **Native macOS `.app` Shortcut (`install-app`):** Generates a double-clickable `Mail Cleanup.app` on Desktop or `~/Applications` with a custom Retina icon and zero Gatekeeper warnings.
+- **Native macOS App (`install-app`):** Builds `Mail Cleanup.app` on Desktop or `~/Applications` with its own window, menus, and Dock icon, and zero Gatekeeper warnings. Closing the window shuts the local server down (it asks first if a scan or cleanup is running). Building the window needs Apple's command line tools (`xcode-select --install`); without them, or with `--browser chrome-app`, it opens in Chrome and you quit with the power button.
 - **Safe RFC 8058 One-Click Unsubscribes:** Automated HTTPS `List-Unsubscribe=One-Click` POSTs only for approved senders (SSRF-hardened).
 - **Future `.ics` Calendar Invite Sync & Daily `launchd` Automation:** Extracts strictly future appointments/reservations and forwards deduplicated `.ics` invites to your work/primary calendar.
 

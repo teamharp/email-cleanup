@@ -42,7 +42,7 @@ from ai_triage import (
     shadow_report,
     test_provider,
 )
-from app_shortcut import install_macos_app
+from app_shortcut import VALID_BROWSER_MODES, install_macos_app
 from ai_assist import (
     apply_rule_proposal,
     build_rule_assistant_context,
@@ -2018,14 +2018,14 @@ def _build_html_page(session_token: str) -> str:
       </div>
 
       <div class="card">
-        <h2>5. Desktop / Applications Shortcut (macOS)</h2>
-        <p class="subtitle">Generate a native <code>Mail Cleanup.app</code> launcher right on this Mac (zero Gatekeeper quarantine warnings) so you can open the Web UI in one double-click without opening Terminal.</p>
+        <h2>5. Mac App</h2>
+        <p class="subtitle">Build <code>Mail Cleanup.app</code> on this Mac. It opens in its own window, and closing the window shuts everything down. Without Apple's command line tools it opens in Chrome instead.</p>
         <div class="row-gap" style="margin-bottom:10px;">
           <select id="shortcutDestSelect" style="padding:8px 10px;border-radius:7px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:0.9rem;">
             <option value="desktop">Desktop (~/Desktop)</option>
             <option value="applications">Applications (~/Applications &mdash; Spotlight &amp; Launchpad)</option>
           </select>
-          <button id="installShortcutBtn" class="btn btn-primary" type="button">Create Mail Cleanup.app Shortcut</button>
+          <button id="installShortcutBtn" class="btn btn-primary" type="button">Create Mail Cleanup.app</button>
         </div>
         <div id="shortcutFeedback" class="help"></div>
       </div>
@@ -4492,7 +4492,7 @@ const TOPIC_SPECS = {topics_js};
     fb.textContent = "Generating Mail Cleanup.app...";
     try {{
       const res = await api("/api/install-app", "POST", {{ target }});
-      fb.textContent = `Created shortcut at ${{res.app_path}} — double-click it anytime to launch the UI.`;
+      fb.textContent = `Created shortcut at ${{res.app_path}} — double-click it anytime to open Mail Cleanup.` + (res.note ? ` It opens in Chrome instead of its own window, because ${{res.note}}.` : "");
     }} catch (err) {{
       fb.textContent = "Could not create shortcut: " + err.message;
     }} finally {{
@@ -5362,6 +5362,8 @@ const TOPIC_SPECS = {topics_js};
   }});
 
   document.getElementById("quitBtn").addEventListener("click", async () => {{
+    const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.appQuit;
+    if (native) {{ native.postMessage(""); return; }}
     try {{ await api("/api/shutdown", "POST", {{}}); }} catch (_) {{}}
     document.body.innerHTML = '<div class="container"><div class="card"><h2>Mail Cleanup &amp; Organizer closed</h2><p class="subtitle">You can close this browser tab now.</p></div></div>';
   }});
@@ -6202,6 +6204,11 @@ def start_ui_server(
                     HTTPStatus.OK,
                     {"active_profile": cur_pid, "profiles": profs},
                 )
+                return
+
+            if parsed.path == "/api/busy":
+                # The Mac app asks this before it quits
+                self._send_json(HTTPStatus.OK, {"busy": jobs.has_running_jobs()})
                 return
 
             if parsed.path == "/api/ai/providers":
@@ -7406,9 +7413,9 @@ def start_ui_server(
                 if target_key not in target_map:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "target must be 'desktop' or 'applications'"})
                     return
-                browser_mode = str(body.get("browser") or "chrome-app").strip().lower()
-                if browser_mode not in ("chrome-app", "chrome", "default"):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "browser must be 'chrome-app', 'chrome', or 'default'"})
+                browser_mode = str(body.get("browser") or "native").strip().lower()
+                if browser_mode not in VALID_BROWSER_MODES:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"browser must be one of: {', '.join(VALID_BROWSER_MODES)}"})
                     return
                 try:
                     res = install_macos_app(

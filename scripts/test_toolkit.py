@@ -2254,7 +2254,7 @@ class TestWebUiServer(unittest.TestCase):
 
             # 1. Generate .app cleanly via CLI with --dest and --no-icon
             proc = subprocess.run(
-                [sys.executable, str(cli), "install-app", "--dest", str(dest_dir), "--no-icon"],
+                [sys.executable, str(cli), "install-app", "--dest", str(dest_dir), "--no-icon", "--browser", "chrome-app"],
                 cwd="/tmp",
                 capture_output=True,
                 text=True,
@@ -2299,6 +2299,24 @@ class TestWebUiServer(unittest.TestCase):
                     dest_dir=td_path / "BadDest",
                     build_icon=False,
                     browser_mode="bogus",
+                )
+
+            # 2c. Native window: built and signed when possible, Chrome with a reason when not
+            for reason in ("no tools", ""):
+                with unittest.mock.patch.object(
+                    app_shortcut, "compile_native", return_value=reason,
+                    side_effect=None if reason else (lambda out: out.write_bytes(b"x") and ""),
+                ):
+                    res = app_shortcut.install_macos_app(script_path=cli, dest_dir=td_path / "N", build_icon=False)
+                contents = td_path / "N" / "Mail Cleanup.app" / "Contents"
+                plist = plistlib.loads((contents / "Info.plist").read_bytes())
+                self.assertEqual((res["note"], res["browser_mode"]), (reason, "chrome-app" if reason else "native"))
+                self.assertEqual(plist["CFBundleExecutable"], "mail-cleanup-launcher" if reason else "MailCleanup")
+                self.assertEqual("LSUIElement" in plist, bool(reason))
+                self.assertEqual([p.name for p in (contents / "MacOS").iterdir()], [plist["CFBundleExecutable"]])
+                self.assertEqual((contents / "Resources" / "mail-cleanup-launcher").exists(), not reason)
+                self.assertEqual(
+                    subprocess.run(["zsh", "-n", res["launcher_path"]], capture_output=True).returncode, 0
                 )
 
             # 3. Verify singleton launcher behavior with isolated state dir & echo open command

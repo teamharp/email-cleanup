@@ -210,8 +210,9 @@ def build_info_plist(
     bundle_id: str = "com.teamharp.mail-cleanup-ui",
     version: str = "1.5.0",
     has_icon: bool = True,
+    native: bool = False,
 ) -> str:
-    """Return XML Info.plist content for a background-less launcher app."""
+    """Return XML Info.plist content for the native window app, or for the windowless browser launcher."""
     safe_name = xml_escape(app_name)
     safe_id = xml_escape(bundle_id)
     safe_ver = xml_escape(version)
@@ -227,16 +228,43 @@ def build_info_plist(
         f"  <key>CFBundleIdentifier</key>\n  <string>{safe_id}</string>\n"
         f"  <key>CFBundleVersion</key>\n  <string>{safe_ver}</string>\n"
         f"  <key>CFBundleShortVersionString</key>\n  <string>{safe_ver}</string>\n"
-        "  <key>CFBundleExecutable</key>\n  <string>mail-cleanup-launcher</string>\n"
+        f"  <key>CFBundleExecutable</key>\n  <string>{NATIVE_EXE if native else LAUNCHER}</string>\n"
         "  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n"
         f"{icon_entry}"
-        "  <key>LSUIElement</key>\n  <true/>\n"
-        "</dict>\n"
+        + (
+            "  <key>NSHighResolutionCapable</key>\n  <true/>\n"
+            "  <key>NSAppTransportSecurity</key>\n"
+            "  <dict>\n    <key>NSAllowsLocalNetworking</key>\n    <true/>\n  </dict>\n"
+            if native
+            else "  <key>LSUIElement</key>\n  <true/>\n"
+        )
+        + "</dict>\n"
         "</plist>\n"
     )
 
 
-VALID_BROWSER_MODES: tuple[str, ...] = ("chrome-app", "chrome", "default")
+# "native" is a real Mac window (needs Apple's command line tools to build); the rest open a browser.
+VALID_BROWSER_MODES: tuple[str, ...] = ("native", "chrome-app", "chrome", "default")
+LAUNCHER = "mail-cleanup-launcher"
+NATIVE_EXE = "MailCleanup"
+NATIVE_SOURCE = Path(__file__).resolve().with_name("MailCleanup.swift")
+
+
+def compile_native(out: Path) -> str:
+    """Build the native window. Returns "" on success, or a short reason it could not be built."""
+    # /usr/bin/swiftc exists on every Mac, but without the tools it only opens an install dialog
+    try:
+        if subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True).returncode != 0:
+            return "Apple's command line tools are not installed (run: xcode-select --install)"
+        proc = subprocess.run(
+            ["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-O", str(NATIVE_SOURCE), "-o", str(out)],
+            capture_output=True, text=True, timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"the Swift compiler could not run ({exc})"
+    if proc.returncode != 0 or not out.is_file():
+        return "the Swift compiler failed: " + (proc.stderr.strip()[-300:] or "no details")
+    return ""
 
 
 def build_launcher_script(
@@ -258,7 +286,11 @@ def build_launcher_script(
         if default_data_dir is not None
         else '"$HOME/.local/share/icloud-mail-cleanup"'
     )
-    if mode == "chrome-app":
+    if mode == "native":
+        # The native window runs this script and reads the address from its output
+        open_body = """  print -r -- "$target"
+  exit 0"""
+    elif mode == "chrome-app":
         open_body = """  if [[ -d "/Applications/Google Chrome.app" || -d "$HOME/Applications/Google Chrome.app" ]]; then
     exec /usr/bin/open -na "Google Chrome" --args --app="$target"
   fi
@@ -385,13 +417,16 @@ def install_macos_app(
     python_exe: str | None = None,
     data_dir: Path | None = None,
     build_icon: bool = True,
-    browser_mode: str = "chrome-app",
+    browser_mode: str = "native",
 ) -> dict[str, Any]:
-    """Generate `<dest_dir>/<app_name>.app` locally with zero quarantine flags."""
+    """Generate `<dest_dir>/<app_name>.app` locally with zero quarantine flags.
+
+    Falls back from "native" to "chrome-app" (with the reason in "note") when the window cannot be built.
+    """
     if sys.platform != "darwin":
         raise RuntimeError("macOS .app shortcuts are only supported on macOS.")
 
-    mode = str(browser_mode or "chrome-app").strip().lower()
+    mode = str(browser_mode or "native").strip().lower()
     if mode not in VALID_BROWSER_MODES:
         raise ValueError(
             f"Invalid browser_mode {browser_mode!r}; expected one of {', '.join(VALID_BROWSER_MODES)}."
@@ -411,6 +446,20 @@ def install_macos_app(
     macos_dir.mkdir(parents=True, exist_ok=True)
     res_dir.mkdir(parents=True, exist_ok=True)
 
+    note = ""
+    native_path = macos_dir / NATIVE_EXE
+    if mode == "native":
+        # Swap the new file in whole: this may be replacing the copy that is running right now
+        with tempfile.TemporaryDirectory(dir=str(target_root), prefix=".mail-cleanup-") as td:
+            built = Path(td) / NATIVE_EXE
+            note = compile_native(built)
+            if not note:
+                os.replace(built, native_path)
+    if note:
+        mode = "chrome-app"
+    if mode != "native":
+        native_path.unlink(missing_ok=True)
+
     icon_ok = False
     icns_path = res_dir / "AppIcon.icns"
     if build_icon:
@@ -420,11 +469,15 @@ def install_macos_app(
 
     plist_path = app_dir / "Contents" / "Info.plist"
     plist_path.write_text(
-        build_info_plist(clean_name, has_icon=icon_ok),
+        build_info_plist(clean_name, has_icon=icon_ok, native=mode == "native"),
         encoding="utf-8",
     )
 
-    launcher_path = macos_dir / "mail-cleanup-launcher"
+    # A script beside a signed program breaks the signature, so the native app keeps it in Resources
+    launcher_path, stale_launcher = macos_dir / LAUNCHER, res_dir / LAUNCHER
+    if mode == "native":
+        launcher_path, stale_launcher = stale_launcher, launcher_path
+    stale_launcher.unlink(missing_ok=True)
     launcher_path.write_text(
         build_launcher_script(
             script_path=script_path,
@@ -439,6 +492,11 @@ def install_macos_app(
     xattr_bin = shutil.which("xattr")
     if xattr_bin:
         subprocess.run([xattr_bin, "-cr", str(app_dir)], capture_output=True)
+    signature = app_dir / "Contents" / "_CodeSignature"
+    if mode == "native":
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(app_dir)], capture_output=True)
+    elif signature.is_dir():
+        shutil.rmtree(signature)
     app_dir.touch()
 
     return {
@@ -447,4 +505,5 @@ def install_macos_app(
         "launcher_path": str(launcher_path),
         "icon_created": bool(icon_ok),
         "browser_mode": mode,
+        "note": note,
     }

@@ -2513,6 +2513,8 @@ def cmd_install_app(args: argparse.Namespace) -> int:
     )
     icon_note = "with custom Retina icon" if res["icon_created"] else "(no icon built)"
     print(f"Created macOS app shortcut: {res['app_path']} {icon_note} [browser: {res['browser_mode']}]")
+    if res["note"]:
+        print(f"Opens in Chrome instead of its own window, because {res['note']}.")
     print("Double-click it in Finder anytime to launch the Mail Cleanup Web UI.")
     return 0
 
@@ -2635,7 +2637,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--dest", default=str(Path.home() / "Desktop"), help="Destination directory for Mail Cleanup.app (default: ~/Desktop)")
     p_app.add_argument("--name", default="Mail Cleanup", help="Application bundle name (default: Mail Cleanup)")
     p_app.add_argument("--no-icon", action="store_true", help="Skip generating AppIcon.icns")
-    p_app.add_argument("--browser", choices=["chrome-app", "chrome", "default"], default="chrome-app", help="Browser launch mode: chrome-app (standalone Chrome window with default fallback), chrome (tab), or default (macOS default browser)")
+    p_app.add_argument("--browser", choices=["native", "chrome-app", "chrome", "default"], default="native", help="How the app opens: native (its own Mac window; closing it shuts everything down), chrome-app (standalone Chrome window with default fallback), chrome (tab), or default (macOS default browser)")
     p_app.set_defaults(func=cmd_install_app)
 
     p_hist = sub.add_parser("history", help="List past cleanup runs and their rollback status")
